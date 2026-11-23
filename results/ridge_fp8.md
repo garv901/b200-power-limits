@@ -19,7 +19,7 @@ All are inferences from the bf16 results and the spec. None is tested.
 1. BW (zero data, I = 0) is 7.3-7.4 TB/s. The TMA stream is the same as in bf16.
 2. The fp8 tensor peak P is about 2 x the bf16 value: 4.4-4.5 PFLOP/s on 148 SMs. The ridge is then at I = 590-620.
 3. With zero data on 96 SMs, opt reaches about 100 % of the fp8 roofline at I >= 640. At I = 128-256 (1-2 MMAs per tile) it is
-   below 100 %, as bf16 at I = 128-192 (n = 2-3 MMAs per tile).
+   below 100 %, as bf16 at I = 128-192 (k = 2-3 MMAs per tile).
 4. With urand data on 148 SMs the cap is active, the power is about 1000 W, and the share of the roofline is lowest near the
    ridge (50-65 %).
 5. At and above the ridge the rate is the tensor peak at the measured clock (about 100 %), so the loss is the clock cut.
@@ -31,7 +31,8 @@ Files: `kernel/ridge/ridge.cu` (it uses `make_idesc_fp8` and `umma_fp8_ss_w` of 
   `tcgen05.mma.cta_group::1.kind::f8f6f4`, M128 N256, K = 32 elements = 32 bytes (bf16: K16 = 32 bytes), e4m3 inputs, fp32 accumulate.
 - Why: the TMA stream, the smem layout, the descriptors (K advance 32 B) and the issue loop stay the same. One MMA still takes 128 tensor cycles at the
   peak rate. So the loop has the same shape as the bf16 loop at the same number of MMAs per tile. The TMA tensor map is unchanged (it copies bytes).
-- I counts tensor FLOP per HBM byte. One fp8 MMA is 2 x 128 x 256 x 32 FLOP = 128 FLOP per tile byte, so n = I / 128 MMAs per tile (bf16: I / 64).
+- I counts tensor FLOP per HBM byte. One fp8 MMA is 2 x 128 x 256 x 32 FLOP = 128 FLOP per tile byte, so k = I / 128 MMAs per tile (bf16: I / 64).
+  In this file k is the number of MMAs per tile and n is the number of SMs.
   The opt arm needs I % 128 = 0. fp8 supports arms naive and opt only.
 - Data (checked: no NaN; e4m3 has no Inf, NaN = 0x7F / 0xFF). `urand`: per byte a random sign, exponent field 6, 3 random mantissa bits (|v| in [0.5, 1), the
   twin of the bf16 urand). `urandx` (fp8 only, extra): full random bytes, NaN codes mapped to 0x7E / 0xFE. `zero`: all zero bytes.
@@ -65,13 +66,13 @@ The BW at 96 SMs is 4.7 % below the BW at 148 SMs (TMA-only stream).
 
 Opt with zero data on 96 SMs (no cap, share4 = 0, 1839-1851 MHz), share of min(I BW96, P96):
 
-| I (MMAs per tile) | 128 (1) | 256 (2) | 384 (3) | 512 (4) | 640 (5) | 768 (6) | 1024 (8) | 1536 (12) |
+| I (k) | 128 (1) | 256 (2) | 384 (3) | 512 (4) | 640 (5) | 768 (6) | 1024 (8) | 1536 (12) |
 |---|---|---|---|---|---|---|---|---|
 | % of roofline | 93.9 | 93.5 | 93.5 | 100.2 | 100.2 | 100.2 | 100.2 | 100.0 |
 
-The 96-SM ridge is at I = 413. **Opt reaches the fp8 roofline (100.0-100.2 %) at and above the ridge (I >= 512).** Below the ridge (I = 128-384, 1-3 MMAs per tile)
-opt loses 6.1-6.5 % by itself with no cap. This matches bf16 at 2-3 MMAs per tile (93.8-94.4 % at I = 128-192, `results/ridge.md`). So below the ridge a share
-below 100 % includes this loop loss. I decided that this is acceptable for the study near and above the ridge, and I marked below-ridge numbers where they appear.
+The 96-SM ridge is at I = 413. **Opt reaches the fp8 roofline (100.0-100.2 %) at and above the ridge (I >= 512).** Below the ridge (I = 128-384, k = 1-3)
+opt loses 6.1-6.5 % by itself with no cap. This matches bf16 at k = 2-3 (93.8-94.4 % at I = 128-192, `results/ridge.md`). So below the ridge a share
+below 100 % includes this loop loss. The study uses opt near and above the ridge, where it has no loop loss; below-ridge numbers are marked where they appear.
 Zero data on 148 SMs is capped near the ridge (share4 = 1 at I = 512-768, 1620-1793 MHz; 90.7 % of the roofline at I = 640), so it is not a no-cap control there.
 
 ## Main table: opt, n = 148, urand (set ridge_fp8, job 25138, boards 52, 61, 9D, 2 rounds)
@@ -84,22 +85,29 @@ R = min(I BW, P), BW = 7.36 TB/s, P = 4481 TFLOP/s (zero data, same boards). Med
 | share of R, % | 98.5 | 84.3 | 72.3 | 63.0 | **56.8** | 60.3 | 64.7 | 67.4 | 69.3 | 71.7 | 74.2 | 75.3 | 81.1 |
 | share of roofline at row clock, % | 98.5 | 84.3 | 83.9 | 99.8 | 99.4 | 99.9 | 99.9 | 99.9 | 99.9 | 100.0 | 100.0 | 100.0 | 100.1 |
 | SM clock, MHz | 1370 | 1158 | 1004 | 982 | 1056 | 1116 | 1202 | 1249 | 1299 | 1333 | 1363 | 1391 | 1492 |
-| power, W | 983 | 1005 | 981 | 982 | 986 | 983 | 1010 | 986 | 1005 | 1007 | 1009 | 984 | 1003 |
+| power, W (`P_W`) | 983 | 1005 | 981 | 982 | 986 | 983 | 1010 | 986 | 1005 | 1007 | 1009 | 984 | 1003 |
+| 1 s NVML power, W (`w_max_nvml`) | 997 | 997 | 996 | 997 | 996 | 998 | 998 | 997 | 997 | 998 | 997 | 996 | 994 |
 | cap loss vs zero, % | 1.4 | 15.6 | 27.6 | 36.4 | 36.8 | 37.3 | 35.3 | 32.6 | 30.7 | 28.3 | 25.8 | 24.7 | 18.9 |
 
-share4 = 1.0 (cap active) in all urand rows with I > 0. I = 0 (TMA only), urand: 7.36 TB/s (100.0 % of BW) at 1964 MHz, 969 W, share4 = 0.
+share4 = 1.0 (cap active) in all urand rows with I > 0. I = 0 (TMA only), urand: 7.36 TB/s (100.0 % of BW) at 1964 MHz, 969 W (`P_W`; 1 s NVML 981 W), share4 = 0.
+
+**Power.** The two power rows are defined in `results/ridge.md` ("What the columns measure"). As in bf16, `P_W` has two modes. Of the 160 capped rows
+(share4 >= 0.99) of job 25138, 119 are 0-3 % below the 1 s NVML average (median `P_W` 983 W) and 41 are 3-4 % above it (median 1035 W). The 1 s NVML
+average of the capped rows is 989-1007 W (5-95 %: 994-1002 W). So the 1003-1010 W values of `P_W` in the table do not show that the board drew more than
+the 1000 W limit, and `P_W` differences of up to about 5 % between columns are not real. Use the 1 s NVML row to compare power.
 Zero data on 148 SMs: 99.9 % of R at I = 128-384, 99.1 % at 512, 90.7 % at 640, 97.3 % at 768, 100 % at I >= 1024 (share4 = 1 at I = 384-768).
 Extra data `urandx` (full random bytes): share of R 73.2, 55.4, 50.5, 53.4, 57.4 % at I = 256, 512, 640, 768, 1024 and 75.6 % at inf; clock 861 MHz at I = 512,
-936 at 640; share of the roofline at the row clock 99.6-100 % at I >= 512. Power 980-1010 W. The data choice moves the clock and the share (min 50.5 % vs 56.8 %).
+936 at 640; share of the roofline at the row clock 99.6-100 % at I >= 512. 1 s NVML power 995-1000 W. The data choice moves the clock and the share (min 50.5 % vs 56.8 %).
 
 Figures: `results/fig/ridge/ridge_fp8_roofline.png`, `ridge_fp8_share.png`, `ridge_fp8_clock_power.png` (script `analysis/ridge_fp8_figs.py`).
+The power panel of `ridge_fp8_clock_power.png` shows `P_W`, so its points and ranges above 1000 W are the high mode, not power above the limit.
 
 ## Outcome
 
 1. **Lowest share of the roofline: 56.8 % at I = 640** (urand, 148 SMs), just above the fp8 ridge (609). With `urandx` it is 50.5 % at I = 640 (extra data type).
    The bf16 minimum was 58.3 % at I = 320 (ridge 304). For fp8 the minimum is next to the ridge too.
 2. **At and above the ridge, the loss is all SM-clock cut.** For I >= 512 the rate is 99.4-100.1 % of the roofline at the measured clock. The clock is lowest at
-   I = 512 (982 MHz, 53 % of 1847 MHz) and rises to 1492 MHz at I = inf. Power stays at 981-1010 W at all I: the cap is active in every urand row.
+   I = 512 (982 MHz, 53 % of 1847 MHz) and rises to 1492 MHz at I = inf. The 1 s NVML power stays at 994-998 W at all I > 0: the cap is active in every urand row.
 3. **Below the ridge the clock cut is not the full loss.** At I = 256 and 384 the rate is 84.3 % and 83.9 % of the roofline at the row clock. At the same number
    of MMAs per tile bf16 gave 84.8 % and 84.0 % (I = 128 and 192). Opt with zero data on 96 SMs loses 6.5 % there with no cap, so the loop explains part of it.
    The rest (about 10 points) has no measured source. This is the same open question as in bf16.

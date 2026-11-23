@@ -367,7 +367,7 @@ def fp8curve(set_main='ridge_fp8'):
                     r = _g8(g, set_main, b, 'naive' if I in ('0', 'inf') else 'opt', I, d, n)
                     if not r: continue
                     o = out[(n, d, I)]
-                    for f in FIELDS: o[f].append(med(r, f))
+                    for f in FIELDS + ('w_max_nvml',): o[f].append(med(r, f))
                     a, f = med(r, 'A_main'), med(r, 'mhz_true'); peak = n * FP8_CYC * f * 1e-6
                     R = P if I == 'inf' else (bw if I == '0' else min(int(I) * bw, P)); Rc = peak if I == 'inf' else (bw if I == '0' else min(int(I) * bw, peak))
                     o['R'].append(R); o['share'].append(100 * a / R); o['rowclk'].append(100 * a / Rc)
@@ -387,9 +387,9 @@ def fp8():
         Id = [I for I in Is if (148, d, I) in c]
         if not Id: continue
         table(f'n = 148, {d} data', [row(148, d, lab, f, Id) for lab, f in (('TFLOP/s', 'A_main'), ('% of R = min(I BW, P)', 'share'), ('% of the roofline at the row clock', 'rowclk'),
-                                       ('SM clock MHz', 'mhz_true'), ('power W', 'P_W'), ('share4', 'share4')) + ((('cap loss vs zero, %', 'caploss'),) if d != 'zero' else ())], Id)
+                                       ('SM clock MHz', 'mhz_true'), ('power W (P_W)', 'P_W'), ('1 s NVML power W', 'w_max_nvml'), ('share4', 'share4')) + ((('cap loss vs zero, %', 'caploss'),) if d != 'zero' else ())], Id)
     I96 = sorted({k[2] for k in c if k[0] == 96 and k[1] == 'urand'}, key=int)
-    if I96: table('n = 96, urand (R uses the n = 96 anchors of set ridge_fp8_roof)', [row(96, 'urand', lab, f, I96) for lab, f in (('TFLOP/s', 'A_main'), ('% of R', 'share'), ('% of the roofline at the row clock', 'rowclk'), ('SM clock MHz', 'mhz_true'), ('power W', 'P_W'), ('share4', 'share4'))], I96)
+    if I96: table('n = 96, urand (R uses the n = 96 anchors of set ridge_fp8_roof)', [row(96, 'urand', lab, f, I96) for lab, f in (('TFLOP/s', 'A_main'), ('% of R', 'share'), ('% of the roofline at the row clock', 'rowclk'), ('SM clock MHz', 'mhz_true'), ('power W (P_W)', 'P_W'), ('1 s NVML power W', 'w_max_nvml'), ('share4', 'share4'))], I96)
 
 
 if __name__ == '__main__':
