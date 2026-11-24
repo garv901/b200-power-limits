@@ -6,6 +6,7 @@ set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source ep/env/env.sh
 source ep/env/gpus.sh
+N_REQ=$(echo "${SLURM_JOB_GPUS:-}" | tr , "\n" | grep -c .); [ "$N_GOOD" -eq "$N_REQ" ] || { echo "!! only $N_GOOD of $N_REQ GPUs usable; stop"; exit 3; }
 OUT=$EP_DATA/probe/$SLURM_JOB_ID; mkdir -p "$OUT"
 source ep/jobs/lib.sh
 echo "== job=$SLURM_JOB_ID out=$OUT $(git rev-parse --short HEAD) ranks=$N_GOOD"

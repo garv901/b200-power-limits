@@ -7,6 +7,7 @@ set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source ep/env/env.sh
 source ep/env/gpus.sh
+N_REQ=$(echo "${SLURM_JOB_GPUS:-}" | tr , "\n" | grep -c .); [ "$N_GOOD" -eq "$N_REQ" ] || { echo "!! only $N_GOOD of $N_REQ GPUs usable; stop"; exit 3; }
 OUT=$EP_DATA/tpcmp/$SLURM_JOB_ID; mkdir -p "$OUT"
 REPEATS=${REPEATS:-2}
 MODELS=${MODELS:-v4pro v4flash qcnext}
