@@ -32,7 +32,16 @@ def _violation_ns(N, h):
 ENERGY_EVERY_S = 0.1
 
 
+def _die_with_parent():
+    """SIGKILL this process when the parent dies (a rank that aborts in C++ skips the daemon cleanup; job 25338)."""
+    import ctypes, os, signal
+    ctypes.CDLL('libc.so.6', use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    if os.getppid() == 1:
+        os._exit(0)
+
+
 def _run(bus, period_s, stop, out_q, max_samples):
+    _die_with_parent()
     import pynvml as N
     N.nvmlInit()
     h = _handle(N, bus)

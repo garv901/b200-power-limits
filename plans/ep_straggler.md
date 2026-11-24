@@ -112,3 +112,16 @@ Stages 2 to 4 go to the `background` partition (more than a few GPU-hours).
 - DeepEP runs with `EP_DISABLE_GIN=1` (NVLink only).
 - A v4pro pass at 16384 tokens per rank takes about 0.7-1.2 s, so the "rested" regime is one long pass, not a short one.
   The 4096-token setting is the short-pass case.
+
+## TP arm (added 2026-11-24)
+
+Question: with the same model, batch and GPUs, does the power limit cost TP MoE prefill more or less than EP?
+Harness `ep/harness/moe_tp.py`, job `ep/jobs/tpcmp.sbatch`, table `ep/analysis/tp_vs_ep.py`.
+
+- Same global batch: tokens_per_rank x ranks (65536 at 4 ranks), the same sequences, the same routing (the EP tables of all ranks joined).
+- Same per-GPU FLOPs: attention heads split by tp; every rank holds all experts with inter/tp (Megatron split).
+- TP layer: attention -> all-reduce (stands in for o_proj) -> permute (Triton) -> DeepGEMM gate_up, fused SwiGLU+FP8, down ->
+  weighted unpermute (Triton) -> all-reduce. EP layer: attention -> DeepEP dispatch -> experts -> combine (moe_ep.py).
+- In TP the routing skew does not make a rank straggler (all ranks do the same work); it only changes the expert sizes.
+- Not modelled in either arm: projections, norms, router, shared experts, compute/comms overlap. TP all-reduces are bf16 NCCL.
+- First comparison: grid epcheck (none 1.0, persistent 1.5; rested, stream; urand, zero), 2 repeats, 3 models, EP4 vs TP4.
