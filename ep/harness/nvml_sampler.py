@@ -1,0 +1,90 @@
+"""Per-GPU NVML sampler in a separate process (no GIL contention with the harness).
+
+Samples at ~1 ms: host time, SM clock (MHz), instant power (mW), clocks-event reasons, energy (mJ).
+Also reads the power-cap violation counter (ns) at start and stop.
+The GPU is selected by PCI bus id, so the CUDA_VISIBLE_DEVICES order does not matter.
+"""
+import multiprocessing as mp
+import time
+
+import numpy as np
+
+
+def _bus_id_of_cuda_device(dev):
+    import torch
+    p = torch.cuda.get_device_properties(dev)
+    return f'{p.pci_domain_id:08x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0'
+
+
+def _handle(N, bus):
+    return N.nvmlDeviceGetHandleByPciBusId(bus.encode() if isinstance(bus, str) else bus)
+
+
+def _violation_ns(N, h):
+    try:
+        v = N.nvmlDeviceGetViolationStatus(h, N.NVML_PERF_POLICY_POWER)
+        return int(v.violationTime)
+    except Exception:
+        return -1
+
+
+def _run(bus, period_s, stop, out_q, max_samples):
+    import pynvml as N
+    N.nvmlInit()
+    h = _handle(N, bus)
+    fi = [N.NVML_FI_DEV_POWER_INSTANT] if hasattr(N, 'NVML_FI_DEV_POWER_INSTANT') else []
+    buf = np.zeros((max_samples, 5), dtype=np.float64)
+    v0 = _violation_ns(N, h)
+    n = 0
+    next_t = time.perf_counter()
+    while not stop.is_set() and n < max_samples:
+        t = time.time()
+        clk = N.nvmlDeviceGetClockInfo(h, N.NVML_CLOCK_SM)
+        if fi:
+            fv = N.nvmlDeviceGetFieldValues(h, fi)[0]
+            pw = fv.value.uiVal if fv.nvmlReturn == 0 else -1
+        else:
+            pw = N.nvmlDeviceGetPowerUsage(h)
+        try:
+            rs = N.nvmlDeviceGetCurrentClocksEventReasons(h)
+        except Exception:
+            rs = -1
+        e = N.nvmlDeviceGetTotalEnergyConsumption(h)
+        buf[n] = (t, clk, pw, rs, e)
+        n += 1
+        next_t += period_s
+        d = next_t - time.perf_counter()
+        if d > 0:
+            time.sleep(d)
+        else:
+            next_t = time.perf_counter()
+    v1 = _violation_ns(N, h)
+    out_q.put({'bus': bus, 'samples': buf[:n], 'viol_ns': (v0, v1),
+               'limit_mW': N.nvmlDeviceGetEnforcedPowerLimit(h)})
+
+
+class Sampler:
+    """with Sampler(dev) as s: ...; then s.result = {'samples': [t, clk, mW, reasons, mJ], 'viol_ns': ...}"""
+
+    COLS = ('t_host', 'sm_mhz', 'power_mw', 'reasons', 'energy_mj')
+
+    def __init__(self, dev=0, period_s=0.001, max_s=600):
+        self.bus = _bus_id_of_cuda_device(dev)
+        self.period_s = period_s
+        self.max_samples = int(max_s / period_s) + 10
+        self.result = None
+
+    def __enter__(self):
+        ctx = mp.get_context('spawn')
+        self.stop, self.q = ctx.Event(), ctx.Queue()
+        self.p = ctx.Process(target=_run, args=(self.bus, self.period_s, self.stop, self.q, self.max_samples), daemon=True)
+        self.p.start()
+        time.sleep(0.2)  # let the sampler take its first samples before the work starts
+        return self
+
+    def __exit__(self, *exc):
+        time.sleep(0.05)
+        self.stop.set()
+        self.result = self.q.get(timeout=60)
+        self.p.join(timeout=10)
+        return False
