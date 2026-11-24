@@ -92,3 +92,26 @@ Notes on these numbers:
   comes from the coarse sampling (next note) and the idle time before the pass; the violation counter shows 0.9-1.7 s at the limit.
 - The NVML sampler gets one sample in 16-50 ms (median), not 1 ms, and is slower under load. Stage and pass times (CUDA events) and the
   violation counter are exact. Job 25316 times each NVML call to find the slow one.
+
+## EP4 (job 25316, GPUs idx3/5/6/7 = bus 61, C3, D1, DF)
+
+- DeepEP test on 4 ranks: pass.
+- Harness check, persistent 1.5: round-trip diff 6.8e-8 to 6.6e-7, GEMM diff 1.38e-6 on all ranks of all 3 models.
+- NVML call time (median, idle and busy the same): SM clock, instant power, power usage, clock reasons < 0.01 ms; violation counter 0.32 ms;
+  **energy counter 3.3-3.5 ms (p90 7.5 ms)**. The energy call limited the sampler. The sampler now reads energy every 100 ms only
+  (not yet run on a GPU at the time of writing).
+
+Short runs, one repeat, median pass ms (all 4 ranks agree to 0.1 %):
+
+| Model | config | zero | urand | urand / zero | straggler experts ms urand / zero | MHz urand | limit time per rank (urand) |
+|---|---|---|---|---|---|---|---|
+| v4pro | none, stream (4 s) | 694 | 891 | 1.28 | - | 1612 | 3.2-3.8 s of ~4.5 s |
+| v4pro | persistent 1.5, stream | 882 | 1177 | 1.33 | 822 / 593 | 1552-1568 | 3.9 s |
+| v4pro | persistent 1.5, rested (2 passes) | 882 | 1172 | 1.33 | 823 / 593 | (coarse) | 1.2-1.6 s |
+| v4pro | none, rested (2 passes) | 818 | 888 | (1.09) | - | (coarse) | 1.1 s |
+| v4flash | persistent 1.5, stream | 319 | 377 | 1.18 | 251 / 205 | 1800-1807 | 2.9-3.4 s |
+| qcnext | persistent 1.5, stream | 238 | 254 | 1.07 | 124 / 120 | 1965 | 0.46 s |
+
+- The v4pro "none, rested, zero" run (818 ms) is slower than the same config in the stream (694 ms), and its rank expert times differ
+  (421-509 ms). Rested runs here have 2 passes and the median includes the first pass after the 2 s idle. To check in stage 1:
+  the first pass after idle (clock ramp from 120 MHz idle, allocator), and whether rested runs need a short warm pass that is not recorded.

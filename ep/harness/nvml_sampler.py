@@ -1,6 +1,7 @@
 """Per-GPU NVML sampler in a separate process (no GIL contention with the harness).
 
 Samples at ~1 ms: host time, SM clock (MHz), instant power (mW), clocks-event reasons, energy (mJ).
+The energy counter call takes 3-7 ms (job 25316), so it is read every ENERGY_EVERY_S only; other rows repeat the last value.
 Also reads the power-cap violation counter (ns) at start and stop.
 The GPU is selected by PCI bus id, so the CUDA_VISIBLE_DEVICES order does not matter.
 """
@@ -28,6 +29,9 @@ def _violation_ns(N, h):
         return -1
 
 
+ENERGY_EVERY_S = 0.1
+
+
 def _run(bus, period_s, stop, out_q, max_samples):
     import pynvml as N
     N.nvmlInit()
@@ -37,6 +41,7 @@ def _run(bus, period_s, stop, out_q, max_samples):
     v0 = _violation_ns(N, h)
     n = 0
     next_t = time.perf_counter()
+    e, t_e = N.nvmlDeviceGetTotalEnergyConsumption(h), time.time()
     while not stop.is_set() and n < max_samples:
         t = time.time()
         clk = N.nvmlDeviceGetClockInfo(h, N.NVML_CLOCK_SM)
@@ -49,7 +54,8 @@ def _run(bus, period_s, stop, out_q, max_samples):
             rs = N.nvmlDeviceGetCurrentClocksEventReasons(h)
         except Exception:
             rs = -1
-        e = N.nvmlDeviceGetTotalEnergyConsumption(h)
+        if t - t_e >= ENERGY_EVERY_S:
+            e, t_e = N.nvmlDeviceGetTotalEnergyConsumption(h), t
         buf[n] = (t, clk, pw, rs, e)
         n += 1
         next_t += period_s
