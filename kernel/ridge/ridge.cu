@@ -29,6 +29,13 @@
 //   I=<int|inf> data=zero|urand arm=<arm> [n=148] [dur_s=3.5] [win_a=0.4] [win_b=0.95] [pre_idle_ms=300] [noload=0] [name=..]
 // One JSON line per config on stdout (the arm is in "xarm").
 // Not checked: the numerical result (the accumulators are not read).
+// dtype=bf16 (default) | fp8 (e4m3, kind::f8f6f4, fp32 accumulate; arms naive and opt only). The tile is the same in BYTES: A tile 128 rows
+// x 128 B (16 KB), resident B tile 256 rows x 128 B, MMA M128 N256 with K = 32 elements = 32 bytes (fp8) instead of K16 (bf16). So the TMA
+// stream, the ring, the smem layout and the MMA issue pattern (k MMAs per 16 KB tile, 128 tensor cycles each) are the same as bf16, and a
+// tile holds 128 fp8 elements per row along K (bf16: 64). One fp8 MMA is 2*128*256*32 FLOP = 128 FLOP per tile byte, so the MMAs per tile
+// are k = I / 128 (bf16: I / 64) and I counts tensor FLOP per HBM byte for both. fp8 data: urand = per byte a random sign, exponent field
+// 6 and 3 random mantissa bits (|v| in [0.5, 1), the fp8 twin of the bf16 urand; no NaN: e4m3 has no Inf, NaN = 0x7F / 0xFF);
+// urandx = fp8 only: full random bytes with the NaN codes mapped to 0x7E / 0xFE (more bit toggling than urand).
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -53,6 +60,7 @@ constexpr int ROWS = 262144, COLS = 8192;   // 4 GB buffer viewed as bf16 [ROWS]
 constexpr int NT = 64;                      // 2 warps: warp 0 = producer (thread 0) + probe (thread 1), warp 1 = MMA
 constexpr int TICK = 16;                    // tiles per window-counter update (one timer read per 16 tiles)
 constexpr int XK = 2, XL = 4, XC2 = 8;      // arm bits
+constexpr int XF8 = 16;                     // dtype bit in V: fp8 e4m3 (set by dtype=fp8)
 
 struct Params {
   CUtensorMap tm;
@@ -71,6 +79,20 @@ __host__ __device__ __forceinline__ unsigned rand_word(unsigned h) {
   unsigned lo = ((h >> 31) << 15) | (126u << 7) | (h & 127u), hi = ((h2 >> 31) << 15) | (126u << 7) | (h2 & 127u);
   return lo | (hi << 16);
 }
+// fp8 word (4 e4m3 bytes) from a hash: mode 1 = urand (sign, exponent field 6, 3 random mantissa bits), mode 2 = urandx (random byte, NaN code avoided)
+__host__ __device__ __forceinline__ unsigned rand_word8(unsigned h, int mode) {
+  unsigned w = 0;
+  for (int i = 0; i < 4; i++) {
+    const unsigned x = (h >> (8 * i)) & 0xFFu;
+    unsigned b = mode == 1 ? ((x & 0x80u) | (6u << 3) | (x & 7u)) : x;
+    if ((b & 0x7Fu) == 0x7Fu) b ^= 1u;
+    w |= b << (8 * i);
+  }
+  return w;
+}
+template <bool F8> DEVI void umma_ss_w(uint32_t d, uint64_t a, uint64_t b, uint32_t idesc, uint32_t acc) {
+  if constexpr (F8) umma_fp8_ss_w(d, a, b, idesc, acc); else umma_bf16_ss_w(d, a, b, idesc, acc);
+}
 DEVI bool mbar_test_wait(uint32_t addr, uint32_t parity) {   // non-blocking test (arm L)
   uint32_t ok;
   asm volatile("{\n .reg .pred P;\n mbarrier.test_wait.parity.shared::cta.b64 P, [%1], %2;\n selp.u32 %0, 1, 0, P;\n}\n"
@@ -84,9 +106,10 @@ __device__ __forceinline__ void mma_role(const Params& p, uint8_t* smem, uint32_
                                          volatile int* s_stop, volatile int* s_nissued, u64 tend, u64 w0, u64 w1) {
   uint8_t* Bs = smem; uint8_t* As = smem + BBYTES;
   const int b = blockIdx.x;
-  constexpr uint32_t idesc = make_idesc_bf16(128, 256);
-  constexpr int u = 64;                                           // FLOP/B of one MMA on one 16 KB tile
-  constexpr u64 fl_mma = 2ull * 128 * 256 * 16;
+  constexpr bool f8 = V & XF8;
+  constexpr uint32_t idesc = f8 ? make_idesc_fp8(128, 256) : make_idesc_bf16(128, 256);
+  constexpr int u = f8 ? 128 : 64;                                // FLOP/B of one MMA on one 16 KB tile
+  constexpr u64 fl_mma = 2ull * 128 * 256 * (f8 ? 32 : 16);
   const uint64_t bd = make_sdesc_k_sw128(smem_u32(Bs));
   u64 cF = 0, cB = 0, c0 = 0, g0 = 0, c1 = 0, g1 = 0; bool in = false;
   auto tick = [&](u64 f, u64 by) {                                // window counter: one globaltimer read
@@ -104,7 +127,7 @@ __device__ __forceinline__ void mma_role(const Params& p, uint8_t* smem, uint32_
 #pragma unroll 1
       for (int j = 0; j < 16; j++)
 #pragma unroll
-        for (int k = 0; k < 4; k++) { umma_bf16_ss_w(tm, ad + 2 * k, bd + 2 * k, idesc, acc); acc = 1; }
+        for (int k = 0; k < 4; k++) { umma_ss_w<f8>(tm, ad + 2 * k, bd + 2 * k, idesc, acc); acc = 1; }
       umma_commit_w(&empty[q]);
       if (it > 0) { mbar_wait(&empty[q ^ 1], ph[q ^ 1]); ph[q ^ 1] ^= 1; }
       it++;
@@ -155,7 +178,7 @@ __device__ __forceinline__ void mma_role(const Params& p, uint8_t* smem, uint32_
         int n = nb; qacc += rem; if (qacc >= u) { qacc -= u; n++; }
         const uint64_t ad = make_sdesc_k_sw128(smem_u32(As + s * TILE));
 #pragma unroll 1
-        for (int j = 0; j < n; j++) { const int k = j & 3; umma_bf16_ss_w(tm, ad + 2 * k, bd + 2 * k, idesc, acc); acc = 1; }
+        for (int j = 0; j < n; j++) { const int k = j & 3; umma_ss_w<f8>(tm, ad + 2 * k, bd + 2 * k, idesc, acc); acc = 1; }
         finish(s, (t + 1) % S, ((t + 1) / S) & 1, n);
       }
     } else {
@@ -167,7 +190,7 @@ __device__ __forceinline__ void mma_role(const Params& p, uint8_t* smem, uint32_
           if (!wait_full(s, par, r * S + s)) goto done;
           const uint64_t ad = ad0 + (uint64_t)(s * (TILE >> 4));
 #pragma unroll
-          for (int i = 0; i < NK; i++) { umma_bf16_ss_w(tm, ad + 2 * (i & 3), bd + 2 * (i & 3), idesc, acc); acc = 1; }
+          for (int i = 0; i < NK; i++) { umma_ss_w<f8>(tm, ad + 2 * (i & 3), bd + 2 * (i & 3), idesc, acc); acc = 1; }
           finish(s, s + 1 < S ? s + 1 : 0, s + 1 < S ? par : par ^ 1, NK);
         }
         par ^= 1;
@@ -193,7 +216,7 @@ __global__ void __launch_bounds__(NT, 1) ridge_kernel(const __grid_constant__ Pa
   const int b = blockIdx.x, tid = threadIdx.x;
   if (b >= p.n_active) return;
   for (int i = tid; i < (BBYTES + S * TILE) / 4; i += NT)          // B and all A slots (A slot 0 is the operand for I = inf)
-    ((unsigned*)smem)[i] = p.data ? rand_word(hash32(b * 1000003u + i * 7u + 12345u)) : 0u;
+    ((unsigned*)smem)[i] = !p.data ? 0u : (V & XF8) ? rand_word8(hash32(b * 1000003u + i * 7u + 12345u), p.data) : rand_word(hash32(b * 1000003u + i * 7u + 12345u));
   fence_proxy_async_smem();
   if (tid == 0) {
     for (int s = 0; s < S; s++) { mbar_init(&full[s], 1); mbar_init(&empty[s], 1); }
@@ -234,16 +257,18 @@ __global__ void __launch_bounds__(NT, 1) ridge_kernel(const __grid_constant__ Pa
   if (tid >= 32) tmem_dealloc(s_tmem, 256);
 }
 
-__global__ void fill_kernel(unsigned* q, size_t n, int data) {
-  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
-    q[i] = data ? rand_word(hash32((unsigned)i ^ hash32((unsigned)(i >> 32) + 77u))) : 0u;
+__global__ void fill_kernel(unsigned* q, size_t n, int data, int f8) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned h = hash32((unsigned)i ^ hash32((unsigned)(i >> 32) + 77u));
+    q[i] = !data ? 0u : f8 ? rand_word8(h, data) : rand_word(h);
+  }
 }
 
 static void sleep_until_s(double t) { double d = t - cap::Nvml::now(); if (d > 0) std::this_thread::sleep_for(std::chrono::duration<double>(d)); }
 static double median(std::vector<double> v) { if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
 typedef void (*KF)(const Params);
-template <int V> static KF kern(int n) {   // n = k MMAs per tile. Without K: one kernel for all k; with K: one kernel per k
+template <int V> static KF kern(int n) {   // n = k MMAs per tile (bf16: I / 64, fp8: I / 128). Without K: one kernel for all k; with K: one kernel per k
   if constexpr ((V & XK) == 0) return ridge_kernel<V>;
   else switch (n) {
     case 1: return ridge_kernel<V, 1>; case 2: return ridge_kernel<V, 2>; case 3: return ridge_kernel<V, 3>; case 4: return ridge_kernel<V, 4>;
@@ -269,7 +294,9 @@ int main() {
     switch (v) {
       case 0: return kern<0>(n); case XK: return kern<XK>(n); case XL: return kern<XL>(n); case XC2: return kern<XC2>(n);
       case XK | XL: return kern<XK | XL>(n); case XK | XC2: return kern<XK | XC2>(n); case XL | XC2: return kern<XL | XC2>(n);
-      case XK | XL | XC2: return kern<XK | XL | XC2>(n); default: return nullptr;
+      case XK | XL | XC2: return kern<XK | XL | XC2>(n);
+      case XF8: return kern<XF8>(n); case XF8 | XK | XL | XC2: return kern<XF8 | XK | XL | XC2>(n);   // fp8: naive and opt only
+      default: return nullptr;
     }
   };
   { int occ = 0; KF k0 = ridge_kernel<0>; CK(cudaFuncSetAttribute(k0, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES));
@@ -283,18 +310,22 @@ int main() {
     const std::string Is = c.s("I", "0"), ds = c.s("data", "urand"), arm = c.s("arm", "naive");
     p.I = Is == "inf" ? -1 : atoi(Is.c_str()); p.noload = (int)c.d("noload", 0);
     if (!armv.count(arm)) { fprintf(stderr, "unknown arm %s\n", arm.c_str()); return 1; }
-    const int v = armv.at(arm);
-    if (v && (p.I <= 0 || ((v & XK) && p.I % 64))) { fprintf(stderr, "arm %s: needs I > 0%s\n", arm.c_str(), (v & XK) ? ", I % 64 = 0" : ""); return 1; }
+    const std::string dt = c.s("dtype", "bf16");
+    if (dt != "bf16" && dt != "fp8") { fprintf(stderr, "dtype must be bf16 or fp8\n"); return 1; }
+    const bool f8 = dt == "fp8"; const int ku = f8 ? 128 : 64;   // I step of one MMA per tile
+    if (f8 && arm != "naive" && arm != "opt") { fprintf(stderr, "dtype=fp8 supports arms naive and opt only\n"); return 1; }
+    const int v = armv.at(arm) | (f8 ? XF8 : 0);
+    if ((v & ~XF8) && (p.I <= 0 || ((v & XK) && p.I % ku))) { fprintf(stderr, "arm %s: needs I > 0%s\n", arm.c_str(), (v & XK) ? (f8 ? ", I % 128 = 0" : ", I % 64 = 0") : ""); return 1; }
     if (p.noload && p.I <= 0) { fprintf(stderr, "noload needs I > 0\n"); return 1; }
-    KF kf = pick(v, p.I / 64);
-    if (!kf) { fprintf(stderr, "arm %s: no kernel for k = %d MMAs per tile\n", arm.c_str(), p.I / 64); return 1; }
+    KF kf = pick(v, p.I / ku);
+    if (!kf) { fprintf(stderr, "arm %s: no kernel for k = %d MMAs per tile\n", arm.c_str(), p.I / ku); return 1; }
     static std::map<KF, bool> attr; if (!attr[kf]) { CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES)); attr[kf] = true; }
-    p.data = ds == "zero" ? 0 : 1;
-    if (ds != "zero" && ds != "urand") { fprintf(stderr, "data must be zero or urand\n"); return 1; }
+    p.data = ds == "zero" ? 0 : ds == "urandx" ? 2 : 1;
+    if (ds != "zero" && ds != "urand" && !(ds == "urandx" && f8)) { fprintf(stderr, "data must be zero or urand (fp8 also urandx)\n"); return 1; }
     p.n_active = (int)c.d("n", nsm);
     const double dur = c.d("dur_s", 3.5), wa = c.d("win_a", 0.4), wb = c.d("win_b", 0.95), win = (wb - wa) * dur;
     p.dur_ns = (long long)(dur * 1e9); p.win_a_ns = (long long)(wa * dur * 1e9); p.win_b_ns = (long long)(wb * dur * 1e9);
-    if (filled != p.data) { fill_kernel<<<4096, 256>>>((unsigned*)buf, nbytes / 4, p.data); CK(cudaGetLastError()); CK(cudaDeviceSynchronize()); filled = p.data; }
+    if (filled != p.data + 4 * f8) { fill_kernel<<<4096, 256>>>((unsigned*)buf, nbytes / 4, p.data, f8); CK(cudaGetLastError()); CK(cudaDeviceSynchronize()); filled = p.data + 4 * f8; }
     std::this_thread::sleep_for(std::chrono::milliseconds((int)c.d("pre_idle_ms", 300)));
     CK(cudaMemset(p.t0, 0, 8)); CK(cudaMemset(p.blk, 0, nsm * 128)); CK(cudaDeviceSynchronize()); *(volatile int*)h_flag = 0;
     kf<<<nsm, NT, SMEM_BYTES>>>(p); CK(cudaGetLastError());
@@ -317,10 +348,10 @@ int main() {
     const double A_F = F / win / 1e12, A_B = B / win / 1e12;
     const cap::Nvml::Sum sm = nv.summary(hA, hB); const double P = (eB - eA) / 1000.0 / (hB - hA);
     const bool vz = ds == "zero" && cap::valid_zero(sm) && P < 950.0;
-    printf("{\"name\":\"%s\",\"round\":%d,\"I\":\"%s\",\"prec\":\"bf16\",\"data\":\"%s\",\"mode\":\"cont\",\"n\":%d,\"A_main\":%.4f,"
+    printf("{\"name\":\"%s\",\"round\":%d,\"I\":\"%s\",\"prec\":\"%s\",\"data\":\"%s\",\"mode\":\"cont\",\"n\":%d,\"A_main\":%.4f,"
            "\"TFLOPS\":%.2f,\"TBs\":%.4f,\"P_W\":%.2f,\"w_max_nvml\":%.1f,\"mhz_true\":%.1f,\"mhz_true_mmawarp\":%.1f,\"mhz_nvml\":%.0f,"
            "\"temp\":%.1f,\"share4\":%.3f,\"reasons\":\"0x%llx\",\"nsamp\":%d,\"valid_zero\":%d,\"stages\":%d,\"noload\":%d,\"xarm\":\"%s\",\"bus\":\"%s\"}\n",
-           c.s("name", "").c_str(), (int)c.d("round", 0), Is.c_str(), ds.c_str(), p.n_active, p.I == 0 ? A_B : A_F, A_F, A_B, P, sm.w_max,
+           c.s("name", "").c_str(), (int)c.d("round", 0), Is.c_str(), dt.c_str(), ds.c_str(), p.n_active, p.I == 0 ? A_B : A_F, A_F, A_B, P, sm.w_max,
            median(m1), median(m2), sm.mhz_avg, sm.temp, sm.share4, sm.rsn_or, sm.n, (int)vz, S, p.noload, arm.c_str(), D.bus);
     fflush(stdout);
   }

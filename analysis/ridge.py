@@ -15,7 +15,7 @@ Usage (from analysis/):
   python3 ridge.py arms      sets ridge_arms (all arms, n = 148) and ridge_loop (noload; n = 96)
   python3 ridge.py high      set ridge_high: opt above the ridge, I = 512-2048 and inf
   python3 ridge.py curve     the opt curve: ridge_arms (I <= 512) + ridge_high (I > 512, inf)"""
-import collections, glob, json, os, sys
+import collections, glob, json, os, re, sys
 import numpy as np
 from lmdata import ROOT
 
@@ -27,13 +27,20 @@ def job(kind): return os.environ.get(f'JOB_{kind.upper()}', '*')
 SPEC_FLOP_CYC = 8192   # bf16 FLOP per cycle per SM (M128 N256 K16 MMA in 128 cycles)
 
 
+def files(d, kind, jb):
+    """Row files <kind>_<job>_r<rank>.jsonl in d. jb = job id or '*' (any job id; a job id has no '_', so set ridge_fp8 does
+    not match the files of set ridge_fp8_roof)."""
+    pat = re.compile(re.escape(kind) + '_' + ('[^_]+' if jb == '*' else re.escape(jb)) + r'_r\d+\.jsonl$')
+    return [f for f in sorted(glob.glob(f'{d}/{kind}_*_r*.jsonl')) if pat.match(os.path.basename(f))]
+
+
 def load(kinds, dirs=None, jb=None):
     """Rows by key (board, arm, I, data, noload, set tag, n). Tag = set name if several sets are loaded, else ''.
     dirs: default DIRS. jb: job id; default job(kind); '*' = all jobs."""
     g = collections.defaultdict(list); hangs = []
     for kind in kinds:
         for d in dirs or DIRS:
-            for f in sorted(glob.glob(f'{d}/{kind}_{jb or job(kind)}_r*.jsonl')):
+            for f in files(d, kind, jb or job(kind)):
                 for l in open(f):
                     r = json.loads(l)
                     if r.get('hang'): hangs.append(r['cfg']); continue
@@ -267,5 +274,124 @@ def high():
     table('opt above the ridge (I = inf: arm naive, no HBM loads), n = 148', rows, Is)
 
 
+# ---------------------------------------------------------------- fp8 (kernel/ridge/ridge.cu dtype=fp8; results/ridge_fp8.md)
+# Sets ridge_fp8_smoke, ridge_fp8_roof, ridge_fp8. One MMA = 128 FLOP per tile byte, 16384 FLOP per cycle per SM.
+# Roofline R = min(I BW, P) with BW (zero, I = 0) and P (zero, I = inf) of the same board, n = 148, set ridge_fp8.
+# Usage: python3 ridge.py ab [<job>]  (bf16 A/B, set ridge_smoke: rows of the new binary in $LM_DATA, rows of the reference
+#        binary in $LM_DATA/ab_ref; default: all job ids)
+#        python3 ridge.py fp8smoke | fp8roof | fp8
+FP8_CYC = 16384
+
+
+def ab(jb=None):
+    jb = jb or (sys.argv[2] if len(sys.argv) > 2 else '*'); base = DIRS[0]
+    def rows(d):
+        o = collections.defaultdict(list)
+        for f in files(d, 'ridge_smoke', jb):
+            for l in open(f):
+                r = json.loads(l)
+                if not r.get('hang'): o[(r['bus'][5:7], r['xarm'], r['I'], r['data'], r.get('noload', 0))].append(r)
+        return o
+    ref, new = rows(os.path.join(base, 'ab_ref')), rows(base)
+    print(f'# bf16 A/B, set ridge_smoke, job {jb}: new binary / reference binary (build/ridge_bf16_ref)\n')
+    print('Per row key (board, arm, I, data): median over the 2 rounds. "within" = |round 1 / round 2 - 1| inside one binary.\n')
+    print('| arm | data | I | new / ref - 1, % (per board) | ref within, % | new within, % | MHz ref | MHz new |'); print('|---|---|---|---|---|---|---|---|')
+    allr = collections.defaultdict(list); keys = sorted({k[1:] for k in ref if k in new}, key=lambda k: (k[0], k[2], int(k[1]) if k[1] != 'inf' else 9999))
+    for arm, I, d, nl in keys:
+        dl, wr, wn, fr, fn = [], [], [], [], []
+        for b in sorted({k[0] for k in ref}):
+            k = (b, arm, I, d, nl)
+            if k not in ref or k not in new: continue
+            ra, na = [r['A_main'] for r in ref[k]], [r['A_main'] for r in new[k]]
+            dl.append(100 * (np.median(na) / np.median(ra) - 1)); allr[(arm, nl)].append(dl[-1])
+            if len(ra) > 1: wr.append(100 * abs(ra[0] / ra[1] - 1))
+            if len(na) > 1: wn.append(100 * abs(na[0] / na[1] - 1))
+            fr.append(np.median([r['mhz_true'] for r in ref[k]])); fn.append(np.median([r['mhz_true'] for r in new[k]]))
+        lab = arm + (' noload' if nl else '')
+        print(f'| {lab} | {d} | {I} | ' + ', '.join(f'{x:+.2f}' for x in dl) + f' | {agg(wr)} | {agg(wn)} | {agg(fr)} | {agg(fn)} |')
+    print()
+    for (arm, nl), v in sorted(allr.items()):
+        print(f'{arm}{" noload" if nl else ""}: new / ref - 1 over all rows and boards: median {np.median(v):+.2f} %, min {min(v):+.2f} %, max {max(v):+.2f} % (n = {len(v)})')
+
+
+def _g8(g, tag, b, a, I, d, n, nl=0):
+    return next((v for k, v in g.items() if k[:5] == (b, a, I, d, nl) and k[5] == tag and k[6] == n), None)
+
+
+def fp8smoke():
+    g, hangs = load(['ridge_fp8_smoke']); T = ''
+    boards = sorted({k[0] for k in g})
+    print(f'# fp8 smoke: set ridge_fp8_smoke, boards {", ".join(boards)}\n')
+    if hangs: print('HANG rows:', *hangs, sep='\n  ')
+    print('| arm | I | data | noload | TFLOP/s | TB/s | MHz | W | share4 | valid_zero |'); print('|---|---|---|---|---|---|---|---|---|---|')
+    for k in sorted(g, key=lambda k: (k[0], k[4], k[1], k[3], k[2] if k[2] in ('0', 'inf') else '%05d' % int(k[2]))):
+        v = g[k]; print(f'| {k[0]} {k[1]} | {k[2]} | {k[3]} | {k[4]} | {med(v, "A_main"):.1f} | {med(v, "TBs"):.3f} | {med(v, "mhz_true"):.0f} | {med(v, "P_W"):.0f} | {med(v, "share4"):.2f} | {int(min(r["valid_zero"] for r in v))} |')
+    print()
+
+
+def fp8roof():
+    g, hangs = load(['ridge_fp8_roof']); boards = sorted({k[0] for k in g})
+    print(f'# fp8 roofline: set ridge_fp8_roof (zero data), boards {", ".join(boards)}\n')
+    if hangs: print('HANG rows:', *hangs, sep='\n  ')
+    anc = anchors(g)
+    print('## Anchors: BW TB/s (I = 0), P TFLOP/s (I = inf), per board and n; clock and share4 of the I = inf row\n')
+    print('| board | n | BW | P | P / n x 148 | ridge P / BW | MHz (inf) | share4 (inf) | P / (n x 16384 x f) |'); print('|---|---|---|---|---|---|---|---|---|')
+    for (b, n), (bw, P) in sorted(anc.items()):
+        r = get(g, b, 'naive', 'inf', 'zero', n)
+        print(f'| {b} | {n} | {bw:.3f} | {P:.0f} | {P / n * 148:.0f} | {P / bw:.0f} | {med(r, "mhz_true"):.0f} | {med(r, "share4"):.2f} | {100 * P * 1e6 / (n * FP8_CYC * med(r, "mhz_true")):.1f} % |')
+    print()
+    Is = sorted({k[2] for k in g if k[1] == 'opt'}, key=int)
+    for n in (96, 148):
+        def cell(fn):
+            return [agg([fn(get(g, b, 'opt', I, 'zero', n), *anc[(b, n)], int(I)) for b in boards if get(g, b, 'opt', I, 'zero', n) and (b, n) in anc]) for I in Is]
+        rows = [('TFLOP/s', cell(lambda r, bw, P, I: med(r, 'A_main'))),
+                ('% of min(I BW, P)', cell(lambda r, bw, P, I: 100 * med(r, 'A_main') / min(I * bw, P))),
+                ('% of the roofline at the row clock', cell(lambda r, bw, P, I: 100 * med(r, 'A_main') / min(I * bw, n * FP8_CYC * med(r, 'mhz_true') * 1e-6))),
+                ('SM clock MHz', cell(lambda r, bw, P, I: med(r, 'mhz_true'))), ('power W', cell(lambda r, bw, P, I: med(r, 'P_W'))),
+                ('share4', cell(lambda r, bw, P, I: med(r, 'share4')))]
+        table(f'opt, zero data, n = {n}', rows, Is)
+
+
+def fp8curve(set_main='ridge_fp8'):
+    """{(n, data, I): {field: [per-board median]}} for opt (arm naive at I = 0 / inf) with R, share, rowclk; anchors per (n) from the same set(s)."""
+    g, _ = load([set_main, 'ridge_fp8_roof']); out = collections.defaultdict(lambda: collections.defaultdict(list)); A = {'BW': [], 'P': []}
+    ancs = anchors(g)
+    for b in sorted({k[0] for k in g}):
+        for n in (148, 96):
+            if (b, n) in ancs: bw, P = ancs[(b, n)]
+            elif n == 96 and any(k[1] == 96 for k in ancs): bw, P = (float(np.median([v[i] for k, v in ancs.items() if k[1] == 96])) for i in (0, 1))   # n = 96 anchors only on the roof-set boards: pooled
+            else: continue
+            if n == 148 and (b, n) in ancs: A['BW'].append(bw); A['P'].append(P)
+            for I in sorted({k[2] for k in g}, key=lambda x: 9999 if x == 'inf' else int(x)):
+                for d in ('urand', 'urandx', 'zero'):
+                    r = _g8(g, set_main, b, 'naive' if I in ('0', 'inf') else 'opt', I, d, n)
+                    if not r: continue
+                    o = out[(n, d, I)]
+                    for f in FIELDS + ('w_max_nvml',): o[f].append(med(r, f))
+                    a, f = med(r, 'A_main'), med(r, 'mhz_true'); peak = n * FP8_CYC * f * 1e-6
+                    R = P if I == 'inf' else (bw if I == '0' else min(int(I) * bw, P)); Rc = peak if I == 'inf' else (bw if I == '0' else min(int(I) * bw, peak))
+                    o['R'].append(R); o['share'].append(100 * a / R); o['rowclk'].append(100 * a / Rc)
+                    z = _g8(g, set_main, b, 'naive' if I in ('0', 'inf') else 'opt', I, 'zero', n)
+                    if z and d != 'zero': o['caploss'].append(100 * (1 - a / med(z, 'A_main')))
+    return out, A
+
+
+def fp8():
+    c, A = fp8curve()
+    Is = sorted({k[2] for k in c if k[0] == 148 and k[1] == 'urand'}, key=lambda x: 9999 if x == 'inf' else int(x))
+    print('# fp8 ridge curve: opt, n = 148 (set ridge_fp8; anchors I = 0 and inf, zero data, same board)\n')
+    print(f'Anchors (zero data): BW {agg(A["BW"])} TB/s, P {agg(A["P"])} TFLOP/s, ridge P / BW = {np.median(A["P"]) / np.median(A["BW"]):.0f}\n')
+    def row(n, d, lab, f, Is_):
+        return (f'{lab}, {d}', [agg(c[(n, d, I)][f]) if (n, d, I) in c else '-' for I in Is_])
+    for d in ('urand', 'zero', 'urandx'):
+        Id = [I for I in Is if (148, d, I) in c]
+        if not Id: continue
+        table(f'n = 148, {d} data', [row(148, d, lab, f, Id) for lab, f in (('TFLOP/s', 'A_main'), ('% of R = min(I BW, P)', 'share'), ('% of the roofline at the row clock', 'rowclk'),
+                                       ('SM clock MHz', 'mhz_true'), ('power W (P_W)', 'P_W'), ('1 s NVML power W', 'w_max_nvml'), ('share4', 'share4')) + ((('cap loss vs zero, %', 'caploss'),) if d != 'zero' else ())], Id)
+    I96 = sorted({k[2] for k in c if k[0] == 96 and k[1] == 'urand'}, key=int)
+    if I96: table('n = 96, urand (R uses the n = 96 anchors of set ridge_fp8_roof)', [row(96, 'urand', lab, f, I96) for lab, f in (('TFLOP/s', 'A_main'), ('% of R', 'share'), ('% of the roofline at the row clock', 'rowclk'), ('SM clock MHz', 'mhz_true'), ('power W (P_W)', 'P_W'), ('1 s NVML power W', 'w_max_nvml'), ('share4', 'share4'))], I96)
+
+
 if __name__ == '__main__':
-    {'smoke': smoke, 'arms': arms, 'high': high, 'curve': curve_table}[sys.argv[1] if len(sys.argv) > 1 else 'arms']()
+    {'smoke': smoke, 'arms': arms, 'high': high, 'curve': curve_table, 'ab': ab, 'fp8smoke': fp8smoke,
+     'fp8roof': fp8roof, 'fp8': fp8}[sys.argv[1] if len(sys.argv) > 1 else 'arms']()

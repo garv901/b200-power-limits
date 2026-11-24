@@ -588,6 +588,31 @@ def bxmp_one_b(seed): return rounds(_bo(), 1, seed + 1000)
 def below_rrzb(seed): return [l for l in _rrz('below_rrz', '')][::-1]
 
 
+# ridge_fp8: the same study for fp8 e4m3 (kernel/ridge/ridge.cu dtype=fp8, results/ridge_fp8.md). Same tile in bytes: one MMA = 128 FLOP per
+# tile byte, so opt needs I % 128 = 0 (k = I / 128 MMAs per tile, k in 1,2,3,4,5,6,8,10,12,16,24,32).
+RIDGE_FP8 = RIDGE_BASE + ' dtype=fp8'
+RIDGE_FP8_96 = RIDGE_FP8.replace('n=148', 'n=96')
+def ridge_fp8_smoke(seed):   # smoke: naive / opt pairs, urandx, anchors, I = 1536 zero (must give <= P), noload
+    it = [PAIR(f'name=ridge_fp8_smoke arm={a} I={I} {RIDGE_FP8}') for a in ('naive', 'opt') for I in (256, 640)]
+    it += [f'name=ridge_fp8_smoke arm=opt I=640 {RIDGE_FP8} data=urandx', f'name=ridge_fp8_smoke arm=opt I=1536 {RIDGE_FP8} data=zero']
+    it += [f'name=ridge_fp8_smoke arm=naive I={I} {RIDGE_FP8} data=zero' for I in (0, 'inf')]
+    it += [f'name=ridge_fp8_smoke arm=opt I=512 noload=1 {RIDGE_FP8} data=zero']
+    return rounds(it, 2, seed)
+def ridge_fp8_roof(seed):   # fp8 roofline: zero data, n = 96 (no cap) and 148; anchors I = 0 (BW) and inf (P); opt across the ridge
+    it = []
+    for fp in (RIDGE_FP8_96, RIDGE_FP8):
+        it += [f'name=ridge_fp8_roof arm=naive I={I} {fp} data=zero' for I in (0, 'inf')]
+        it += [f'name=ridge_fp8_roof arm=opt I={I} {fp} data=zero' for I in (128, 256, 384, 512, 640, 768, 1024, 1536)]
+    return rounds(it, 2, seed)
+def ridge_fp8(seed):   # main: opt, urand/zero pairs, n = 148, I = 128-4096 and anchors; n = 96 urand pairs; urandx (full random bytes)
+    it = [PAIR(f'name=ridge_fp8 arm=opt I={I} {RIDGE_FP8}') for I in (128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 2048, 3072, 4096)]
+    it += [PAIR(f'name=ridge_fp8 arm=naive I={I} {RIDGE_FP8}') for I in (0, 'inf')]
+    it += [PAIR(f'name=ridge_fp8 arm=opt I={I} {RIDGE_FP8_96}') for I in (384, 512, 640, 768)]
+    it += [f'name=ridge_fp8 arm=opt I={I} {RIDGE_FP8} data=urandx' for I in (256, 512, 640, 768, 1024)]
+    it += [f'name=ridge_fp8 arm=naive I=inf {RIDGE_FP8} data=urandx']
+    return rounds(it, 2, seed)
+
+
 SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l3, 50),
         'rul': (rul, 70), 'wa': (wa, 80), 'wb': (wb, 90), 'e1s': (e1s, 100),
         'g0': (g0, 110), 'k': (k, 120), 't2': (t2, 140), 's3': (s3, 150), 'q4': (q4, 160), 'sm': (sm, 180), 'qs': (qs, 190),
@@ -603,7 +628,8 @@ SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l
         'bxmp_smoke': (bxmp_smoke, 750), 'bxmp': (bxmp, 760), 'bxmp_ref': (bxmp_ref, 770),
         'bxmp_ridge_smoke': (bxmp_ridge_smoke, 775), 'bxmp_ridge': (bxmp_ridge, 780), 'below_ridgeref': (below_ridgeref, 790),
         'bxmp_rrza': (bxmp_rrza, 800), 'below_rrza': (below_rrza, 800), 'bxmp_rrzb': (bxmp_rrzb, 800), 'below_rrzb': (below_rrzb, 800),
-        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820)}
+        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820),
+        'ridge_fp8_smoke': (ridge_fp8_smoke, 500), 'ridge_fp8_roof': (ridge_fp8_roof, 510), 'ridge_fp8': (ridge_fp8, 520)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)
