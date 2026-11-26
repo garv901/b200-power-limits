@@ -39,6 +39,11 @@ def parse():
     p.add_argument('--no-attn', action='store_true')
     p.add_argument('--check', action='store_true', help='check dispatch/GEMM/combine results, then exit')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--wfmt', default='fp8', choices=['fp8', 'fp4'], help='expert weight format (V4-Pro ships fp4)')
+    p.add_argument('--probe', type=int, default=0, help='1: in-kernel SM clock probe + stage marks (perturbs the run slightly)')
+    p.add_argument('--datas', default='urand,zero', help='data modes to run: urand, zero, real (real expert weights)')
+    p.add_argument('--real-shard', default='', help='safetensors shard with one V4-Pro layer of routed experts (for data real)')
+    p.add_argument('--real-layer', type=int, default=10)
     p.add_argument('--out', required=True)
     return p.parse_args()
 
@@ -78,34 +83,50 @@ class Layer:
         self.w = torch.full((tokens, shape.topk), 1.0 / shape.topk, dtype=torch.float, device='cuda')
         self.num_sms = ep_buffer.get_theoretical_num_sms(shape.experts, shape.topk)
 
-    def forward(self, topk_idx, ev):
-        """ev: 5 CUDA events recorded at the stage edges. Returns (combined, received token rows)."""
+    def forward(self, topk_idx, ev, mark=None):
+        """ev: 5 CUDA events recorded at the stage edges; mark(k): optional probe mark at edge k.
+        Returns (combined, received token rows)."""
         from experts import expert_layer
-        ev[0].record()
+        mark = mark or (lambda k: None)
+        ev[0].record(); mark(0)
         if not self.no_attn:
             self.attn.run(self.q, self.k, self.v)
-        ev[1].record()
+        ev[1].record(); mark(1)
         recv_x, _, recv_w, handle, _ = self.buf.dispatch(
             self.x, topk_idx=topk_idx, topk_weights=self.w, num_experts=self.shape.experts,
             num_max_tokens_per_rank=self.tokens, expert_alignment=self.align, num_sms=self.num_sms,
             do_cpu_sync=True, do_expand=True, do_zero_padding=True, use_tma_aligned_col_major_sf=False)
-        ev[2].record()
+        ev[2].record(); mark(2)
         from experts import psum_to_row_layout
         lay = psum_to_row_layout(handle.psum_num_recv_tokens_per_expert, recv_x[0].shape[0], self.align)
         y = expert_layer(recv_x, self.bank, lay)
         y.mul_(recv_w.unsqueeze(1).to(y.dtype))
-        ev[3].record()
+        ev[3].record(); mark(3)
         out, _, _ = self.buf.combine(y, handle=handle)
-        ev[4].record()
+        ev[4].record(); mark(4)
         return out, int(recv_x[0].shape[0]), handle
 
 
-def run_pass(layers_obj, tables_pass, n_layers, events):
+def run_pass(layers_obj, tables_pass, n_layers, events, probe=None, pass_idx=0):
     rows = []
     for l in range(n_layers):
-        _, r, _ = layers_obj.forward(tables_pass[l], events[l])
+        mk = (lambda k, b=(pass_idx * n_layers + l) * 5: probe.mark(b + k)) if probe is not None else None
+        _, r, _ = layers_obj.forward(tables_pass[l], events[l], mk)
         rows.append(r)
     return rows
+
+
+def stage_mhz(probe_cls, trace, marks, n_passes, n_layers):
+    """(passes, layers, 4) mean SM clock in each stage window, from the probe trace and the stage marks."""
+    out = np.full((n_passes, n_layers, 4), np.nan, dtype=np.float32)
+    for p in range(n_passes):
+        for l in range(n_layers):
+            b = (p * n_layers + l) * 5
+            if b + 4 >= len(marks):
+                return out
+            for k in range(4):
+                out[p, l, k] = probe_cls.window_mhz(trace, marks[b + k], marks[b + k + 1])
+    return out
 
 
 def stage_ms(events, n_layers):
@@ -166,11 +187,22 @@ def main():
                            use_fp8_dispatch=True, explicitly_destroy=True)
     nl = shape.local_experts(ep)
     t0 = time.time()
-    banks = {d: ExpertBank(shape, nl, data=d, seed=100 + rank) for d in ('urand', 'zero')}
+    datas = args.datas.split(',')
+    real = None
+    if 'real' in datas:
+        from real_weights import loader
+        real = loader(args.real_shard, args.real_layer, shape, rank * nl, nl, args.wfmt)
+    banks = {d: ExpertBank(shape, nl, data=d, seed=100 + rank, wfmt=args.wfmt, real=real if d == 'real' else None)
+             for d in datas}
     log(f'model {args.model} ep{ep} local experts {nl} tokens/rank {args.tokens} layers {n_layers} align {align} '
         f'banks {time.time() - t0:.0f} s, mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB')
-    layer_objs = {d: Layer(shape, args.model, args.tokens, buf, banks[d], d, args.attn_backend, args.no_attn, align)
-                  for d in ('urand', 'zero')}
+    # activations and attention inputs: random for urand and real (real weights, random activations), zero for zero
+    layer_objs = {d: Layer(shape, args.model, args.tokens, buf, banks[d], 'zero' if d == 'zero' else 'urand',
+                           args.attn_backend, args.no_attn, align) for d in datas}
+    probe = None
+    if args.probe:
+        from probe import Probe
+        probe = Probe(max_marks=64 * n_layers * 5)
 
     if args.check:
         tabs = make_tables(shape, args.tokens, ep, rank, 'persistent', 1.5, 1, 1, seed=args.seed)
@@ -181,7 +213,7 @@ def main():
         json.dump(allr, open(os.path.join(args.out, 'check.json'), 'w'), indent=1)
         buf.destroy(); dist.destroy_process_group(); return
 
-    configs = [(s, i, rg, d, rep) for (s, i, rg) in grid(args) for d in ('urand', 'zero') for rep in range(args.repeats)]
+    configs = [(s, i, rg, d, rep) for (s, i, rg) in grid(args) for d in datas for rep in range(args.repeats)]
     random.Random(args.seed).shuffle(configs)
     log(f'{len(configs)} runs')
     summ = open(os.path.join(args.out, 'runs.jsonl'), 'a') if rank == 0 else None
@@ -189,7 +221,7 @@ def main():
     tables_cache = {}
     # warm-up: JIT compile every kernel shape path once
     warm = make_tables(shape, args.tokens, ep, rank, 'none', 1.0, min(n_layers, 2), 1, seed=999)
-    for d in ('urand', 'zero'):
+    for d in datas:
         ev = [[torch.cuda.Event(enable_timing=True) for _ in range(5)] for _ in range(2)]
         run_pass(layer_objs[d], warm[0], min(n_layers, 2), ev)
     torch.cuda.synchronize(); dist.barrier()
@@ -205,13 +237,15 @@ def main():
         torch.cuda.synchronize(); dist.barrier()
         time.sleep(args.rest_s)
         with Sampler(0, max_s=args.stream_s + args.rest_s * (args.rested_passes + 1) + 30) as smp:
+            if probe is not None:
+                probe.start()
             if regime == 'rested':
                 for p in range(args.rested_passes):
                     if p:
                         torch.cuda.synchronize(); dist.barrier(); time.sleep(args.rest_s)
                     ev = [[torch.cuda.Event(enable_timing=True) for _ in range(5)] for _ in range(n_layers)]
                     starts.append(time.time())
-                    rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev))
+                    rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev, probe, p))
                     events.append(ev)
             else:
                 t_end = time.time() + args.stream_s
@@ -219,7 +253,7 @@ def main():
                 while True:
                     ev = [[torch.cuda.Event(enable_timing=True) for _ in range(5)] for _ in range(n_layers)]
                     starts.append(time.time())
-                    rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev))
+                    rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev, probe, p))
                     events.append(ev)
                     p += 1
                     # all ranks stop after the same pass count
@@ -229,6 +263,12 @@ def main():
                         break
             torch.cuda.synchronize()
             ends = time.time()
+            mhz = np.full((len(events), n_layers, 4), np.nan, dtype=np.float32)
+            probe_sm = -1
+            if probe is not None:
+                from probe import Probe
+                trace, marks, probe_sm = probe.stop(len(events) * n_layers * 5)
+                mhz = stage_mhz(Probe, trace, marks, len(events), n_layers)
         st = np.stack([stage_ms(ev, n_layers) for ev in events])           # (passes, layers, 4)
         pass_ms = np.array([ev[0][0].elapsed_time(ev[-1][4]) for ev in events], dtype=np.float32)
         shares = [rank_shares(ep, imb, straggler_of(skew, l, 0, ep))[rank] for l in range(n_layers)]
@@ -236,7 +276,8 @@ def main():
         np.savez_compressed(os.path.join(args.out, f'{name}_rank{rank}.npz'),
                             stage_ms=st, pass_ms=pass_ms, pass_start=np.array(starts), t_end=ends,
                             recv_rows=np.array(rows_all), nvml=smp.result['samples'],
-                            viol_ns=np.array(smp.result['viol_ns']), share_pass0=np.array(shares))
+                            viol_ns=np.array(smp.result['viol_ns']), share_pass0=np.array(shares), stage_mhz=mhz,
+                            probe_sm=probe_sm)
         # summary over ranks
         viol_ms = (smp.result['viol_ns'][1] - smp.result['viol_ns'][0]) / 1e6
         busy = smp.result['samples']
@@ -246,17 +287,20 @@ def main():
                 'sm_mhz_med': float(np.median(busy[:, 1])) if len(busy) else None,
                 'power_w_med': float(np.median(busy[:, 2]) / 1e3) if len(busy) else None,
                 'energy_j': float((busy[-1, 4] - busy[0, 4]) / 1e3) if len(busy) > 1 else None,
-                'recv_rows_mean': float(np.mean(rows_all))}
+                'recv_rows_mean': float(np.mean(rows_all)),
+                'experts_mhz_med': float(np.nanmedian(mhz[:, :, 2])) if probe is not None else None,
+                'layer0_experts_mhz': float(np.nanmedian(mhz[:, 0, 2])) if probe is not None else None,
+                'experts_ms_layer0': float(np.median(st[:, 0, 2]))}
         allm = [None] * ep
         dist.all_gather_object(allm, mine)
         if rank == 0:
-            row = {'run': name, 'model': args.model, 'ep': ep, 'tokens': args.tokens, 'layers': n_layers, 'skew': skew,
+            row = {'run': name, 'model': args.model, 'ep': ep, 'wfmt': args.wfmt, 'probe': args.probe, 'tokens': args.tokens, 'layers': n_layers, 'skew': skew,
                    'imb': imb, 'regime': regime, 'data': data, 'rep': rep, 'passes': len(pass_ms),
                    'wall_s': ends - starts[0], 'ranks': allm}
             summ.write(json.dumps(row) + '\n'); summ.flush()
             log(f'{ci + 1}/{len(configs)} {name}: passes {len(pass_ms)} pass ms {[round(a["pass_ms_med"], 1) for a in allm]} '
                 f'experts ms {[round(a["experts_ms_med"], 1) for a in allm]} MHz {[a["sm_mhz_med"] for a in allm]} '
-                f'viol ms {[round(a["viol_ms"]) for a in allm]}')
+                f'viol ms {[round(a["viol_ms"]) for a in allm]} probe experts MHz {[a["experts_mhz_med"] and round(a["experts_mhz_med"]) for a in allm]}')
     buf.destroy()
     dist.destroy_process_group()
 
