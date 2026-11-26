@@ -37,6 +37,13 @@ class Ckpt:
             self.h[f] = safe_open(os.path.join(self.dir, f), framework='pt', device='cpu')
         return self.h[f].get_tensor(key).to(dev)
 
+    def get_rows(self, key, r0, r1, dev='cuda'):
+        """Rows r0..r1 of a tensor without reading the rest (safetensors slice on the first dim)."""
+        f = self.map[key]
+        if f not in self.h:
+            self.h[f] = safe_open(os.path.join(self.dir, f), framework='pt', device='cpu')
+        return self.h[f].get_slice(key)[r0:r1].to(dev)
+
     def has(self, key):
         return key in self.map
 
@@ -52,10 +59,10 @@ def load_routed(ck, L, e0, e1, i0=0, i1=I, dev='cuda'):
     w2 = torch.empty(n, H, Ii // 2, dtype=torch.int8, device=dev)
     s2 = torch.empty(n, H, Ii // 32, dtype=torch.uint8, device=dev)
     for j, e in enumerate(range(e0, e1)):
-        w13[j, :Ii] = ck.get(p + f'{e}.w1.weight', dev)[i0:i1]
-        w13[j, Ii:] = ck.get(p + f'{e}.w3.weight', dev)[i0:i1]
-        s13[j, :Ii] = ck.get(p + f'{e}.w1.scale', dev).view(torch.uint8)[i0:i1]
-        s13[j, Ii:] = ck.get(p + f'{e}.w3.scale', dev).view(torch.uint8)[i0:i1]
+        w13[j, :Ii] = ck.get_rows(p + f'{e}.w1.weight', i0, i1, dev)
+        w13[j, Ii:] = ck.get_rows(p + f'{e}.w3.weight', i0, i1, dev)
+        s13[j, :Ii] = ck.get_rows(p + f'{e}.w1.scale', i0, i1, dev).view(torch.uint8)
+        s13[j, Ii:] = ck.get_rows(p + f'{e}.w3.scale', i0, i1, dev).view(torch.uint8)
         w2[j] = ck.get(p + f'{e}.w2.weight', dev)[:, i0 // 2:i1 // 2]
         s2[j] = ck.get(p + f'{e}.w2.scale', dev).view(torch.uint8)[:, i0 // 32:i1 // 32]
     return dict(w13=w13, s13=s13, w2=w2, s2=s2)
