@@ -193,6 +193,7 @@ class V4Attention:
         # with replay, copy the live indexer choice before the replay overwrites it (one 4 MB/1K-token copy)
         self.keep_live_choice = True
         self._meta_cache: Dict[tuple, list] = {}
+        self._q_pad: Optional[torch.Tensor] = None
 
         pre = f"layers.{layer_id}.attn."
         W = {k[len(pre):] if k.startswith(pre) else k: v for k, v in weights.items()}
@@ -409,8 +410,12 @@ class V4Attention:
         q_lora = self.q_norm(qkv_a[:, :Q_LORA])  # BF16 normalized q_lora (also the indexer's input)
         q = _fp8_linear(q_lora, self.wq_b).view(T, H, HEAD_DIM)
         if KH != H:
-            # CUDA keeps the padded heads uninitialized (new_empty); their sink is 0 and their output is dropped
-            q_padded = x.new_empty(T, KH, HEAD_DIM)
+            # Padded query heads (attention TP): SGLang V4 on CUDA uses new_empty (stale memory) here, V4.1 a
+            # persistent zeroed buffer (_zero_padded_q). We keep one zeroed buffer per instance so the padded
+            # heads hold zeros in every data mode (same kernel work, no stale data); sink 0, output dropped.
+            if self._q_pad is None or self._q_pad.shape[0] < T:
+                self._q_pad = x.new_zeros(T, KH, HEAD_DIM)
+            q_padded = self._q_pad[:T]
             q_out = q_padded[:, :H, :]
         else:
             q_padded, q_out = None, torch.empty_like(q)
