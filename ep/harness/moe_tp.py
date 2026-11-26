@@ -99,7 +99,9 @@ class TPLayer:
         if not self.no_attn:
             self.attn.run(self.q, self.k, self.v)
         ev[1].record()
-        dist.all_reduce(self.h)
+        # AVG, not SUM: self.h is replicated and reused by every layer, so a SUM multiplied it by tp each layer and
+        # overflowed BF16 to Inf after ~64 layers (found by the 2026-11-26 audit). Same NCCL traffic and kernel.
+        dist.all_reduce(self.h, op=dist.ReduceOp.AVG)
         ev[2].record()
         layout, dest, m = self.permute(topk_idx)
         ev[3].record()
@@ -163,7 +165,7 @@ def main():
     log = (lambda *a: print(f'[{time.strftime("%H:%M:%S")}]', *a, flush=True)) if rank == 0 else (lambda *a: None)
 
     t0 = time.time()
-    banks = {d: ExpertBank(tshape, shape.experts, data=d, seed=100 + rank) for d in ('urand', 'zero')}
+    banks = {d: ExpertBank(tshape, shape.experts, data=d, seed=100 + rank, wfmt=args.wfmt) for d in ('urand', 'zero')}
     log(f'model {args.model} tp{tp} experts {shape.experts} x inter {tshape.inter} tokens/pass {args.tokens * tp} '
         f'layers {n_layers} align {align} banks {time.time() - t0:.0f} s')
     Ls = {d: TPLayer(shape, tshape, args.model, args.tokens, tp, banks[d], d, args.attn_backend, args.no_attn, align)
