@@ -31,3 +31,6 @@ int pr_stop(u64* host, int* smid_out) {   // returns number of samples, copies 2
 void pr_mark(void* s, int lane, int i) { mark_k<<<1, 1, 0, (cudaStream_t)s>>>(d_mk + (size_t)lane * g_mkn, i); }
 int pr_marks(int lane, int n, u64* host) { return (int)cudaMemcpy(host, d_mk + (size_t)lane * g_mkn, (size_t)n * 8, cudaMemcpyDeviceToHost); }
 }
+// 2026-11-26: a non-blocking side stream for the probe. A blocking stream would serialize with the legacy default
+// stream that PyTorch work uses, so the probe would run before (not during) the work.
+extern "C" void* pr_new_stream() { cudaStream_t s; if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)) return 0; return (void*)s; }

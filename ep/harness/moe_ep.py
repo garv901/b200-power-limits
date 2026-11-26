@@ -242,7 +242,7 @@ def main():
             if regime == 'rested':
                 for p in range(args.rested_passes):
                     if p:
-                        torch.cuda.synchronize(); dist.barrier(); time.sleep(args.rest_s)
+                        torch.cuda.current_stream().synchronize(); dist.barrier(); time.sleep(args.rest_s)  # no device sync: probe
                     ev = [[torch.cuda.Event(enable_timing=True) for _ in range(5)] for _ in range(n_layers)]
                     starts.append(time.time())
                     rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev, probe, p))
@@ -261,7 +261,7 @@ def main():
                     dist.all_reduce(stop, op=dist.ReduceOp.MAX)
                     if stop.item():
                         break
-            torch.cuda.synchronize()
+            torch.cuda.current_stream().synchronize()   # not a device sync: the probe kernel may still spin
             ends = time.time()
             mhz = np.full((len(events), n_layers, 4), np.nan, dtype=np.float32)
             probe_sm = -1
@@ -300,7 +300,7 @@ def main():
             summ.write(json.dumps(row) + '\n'); summ.flush()
             log(f'{ci + 1}/{len(configs)} {name}: passes {len(pass_ms)} pass ms {[round(a["pass_ms_med"], 1) for a in allm]} '
                 f'experts ms {[round(a["experts_ms_med"], 1) for a in allm]} MHz {[a["sm_mhz_med"] for a in allm]} '
-                f'viol ms {[round(a["viol_ms"]) for a in allm]} probe experts MHz {[a["experts_mhz_med"] and round(a["experts_mhz_med"]) for a in allm]}')
+                f'viol ms {[round(a["viol_ms"]) for a in allm]} probe experts MHz {[a["experts_mhz_med"] for a in allm]}')
     buf.destroy()
     dist.destroy_process_group()
 

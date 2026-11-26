@@ -6,6 +6,7 @@ NVML hides the fast power limiter (study/refcheck, study/l2clock), so the true c
     pr.start()                 # before the timed work
     pr.mark(i)                 # on the current stream, at each stage edge
     trace, marks, sm = pr.stop(n_marks)
+While the probe runs, never call torch.cuda.synchronize() (device sync): it waits for the probe kernel.
     mhz = Probe.window_mhz(trace, t0, t1)
 """
 import ctypes, os
@@ -24,6 +25,7 @@ def _lib():
         _LIB.pr_stop.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         _LIB.pr_mark.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         _LIB.pr_marks.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        _LIB.pr_new_stream.restype = ctypes.c_void_p
     return _LIB
 
 
@@ -32,11 +34,17 @@ class Probe:
         self.cap, self.max_marks = cap, max_marks
         rc = _lib().pr_init(cap, 1, max_marks)
         assert rc == 0, f'pr_init {rc}'
-        self.side = torch.cuda.Stream()
+        self.side = _lib().pr_new_stream()            # non-blocking (see probe.cu)
+        assert self.side
         self.buf = np.empty(2 * cap, dtype=np.uint64)
+        # Load mark_k and probe_k now: with lazy module loading the first launch of a kernel waits for running
+        # kernels, so a first mark during the spinning probe would wait until the probe ends.
+        self.mark(0)
+        self.start()
+        self.stop(0)
 
     def start(self):
-        rc = _lib().pr_start(ctypes.c_void_p(self.side.cuda_stream))
+        rc = _lib().pr_start(ctypes.c_void_p(self.side))
         assert rc == 0, f'pr_start {rc}'
 
     def mark(self, i):
@@ -44,7 +52,8 @@ class Probe:
             _lib().pr_mark(ctypes.c_void_p(torch.cuda.current_stream().cuda_stream), 0, i)
 
     def stop(self, n_marks):
-        torch.cuda.synchronize()
+        # Stream sync only: a device sync would wait for the spinning probe kernel itself (it stops only on the flag).
+        torch.cuda.current_stream().synchronize()
         sm = ctypes.c_int(-1)
         n = _lib().pr_stop(self.buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(sm))
         trace = self.buf[:2 * n].reshape(n, 2).copy()
