@@ -93,29 +93,47 @@ class TPLayer:
     def unpermute(self, y, dest):
         return gather_sum(y, dest.view(self.T, self.shape.topk), self.w, self.out)
 
-    def forward(self, topk_idx, ev):
+    def forward(self, topk_idx, ev, mark=None):
         from experts import expert_layer
-        ev[0].record()
+        mark = mark or (lambda k: None)
+        ev[0].record(); mark(0)
         if not self.no_attn:
             self.attn.run(self.q, self.k, self.v)
-        ev[1].record()
+        ev[1].record(); mark(1)
         # AVG, not SUM: self.h is replicated and reused by every layer, so a SUM multiplied it by tp each layer and
         # overflowed BF16 to Inf after ~64 layers (found by the 2026-11-26 audit). Same NCCL traffic and kernel.
         dist.all_reduce(self.h, op=dist.ReduceOp.AVG)
-        ev[2].record()
+        ev[2].record(); mark(2)
         layout, dest, m = self.permute(topk_idx)
-        ev[3].record()
+        ev[3].record(); mark(3)
         y = expert_layer((self.xq[:m].view(torch.float8_e4m3fn), self.xs[:m]), self.bank, layout)
-        ev[4].record()
+        ev[4].record(); mark(4)
         out = self.unpermute(y, dest)
-        ev[5].record()
+        ev[5].record(); mark(5)
         dist.all_reduce(out)
-        ev[6].record()
+        ev[6].record(); mark(6)
         return out, m
 
 
-def run_pass(L, tables_pass, n_layers, events):
-    return [L.forward(tables_pass[l], events[l])[1] for l in range(n_layers)]
+def run_pass(L, tables_pass, n_layers, events, probe=None, pass_idx=0):
+    out = []
+    for l in range(n_layers):
+        mk = (lambda k, b=(pass_idx * n_layers + l) * NE: probe.mark(b + k)) if probe is not None else None
+        out.append(L.forward(tables_pass[l], events[l], mk)[1])
+    return out
+
+
+def stage_mhz(trace, marks, n_passes, n_layers):
+    from probe import Probe
+    out = np.full((n_passes, n_layers, NE - 1), np.nan, dtype=np.float32)
+    for p in range(n_passes):
+        for l in range(n_layers):
+            b = (p * n_layers + l) * NE
+            if b + NE - 1 >= len(marks):
+                return out
+            for k in range(NE - 1):
+                out[p, l, k] = Probe.window_mhz(trace, marks[b + k], marks[b + k + 1])
+    return out
 
 
 def stage_ms(events, n_layers):
@@ -171,6 +189,10 @@ def main():
     Ls = {d: TPLayer(shape, tshape, args.model, args.tokens, tp, banks[d], d, args.attn_backend, args.no_attn, align)
           for d in ('urand', 'zero')}
     log(f'mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB')
+    probe = None
+    if args.probe:
+        from probe import Probe
+        probe = Probe(max_marks=64 * n_layers * NE)
 
     if args.check:
         tabs = joined_tables(shape, args.tokens, tp, 'persistent', 1.5, 1, 1, args.seed)
@@ -204,14 +226,16 @@ def main():
         torch.cuda.synchronize(); dist.barrier()
         time.sleep(args.rest_s)
         with Sampler(0, max_s=args.stream_s + args.rest_s * (args.rested_passes + 1) + 30) as smp:
+            if probe is not None:
+                probe.start()
             p = 0
             t_end = time.time() + args.stream_s
             while True:
                 if regime == 'rested' and p:
-                    torch.cuda.synchronize(); dist.barrier(); time.sleep(args.rest_s)
+                    torch.cuda.current_stream().synchronize(); dist.barrier(); time.sleep(args.rest_s)  # no device sync: probe
                 ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in range(n_layers)]
                 starts.append(time.time())
-                rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev))
+                rows_all.append(run_pass(L, tabs[p % n_tab_passes], n_layers, ev, probe, p))
                 events.append(ev)
                 p += 1
                 if regime == 'rested':
@@ -222,15 +246,19 @@ def main():
                 dist.all_reduce(stop, op=dist.ReduceOp.MAX)
                 if stop.item():
                     break
-            torch.cuda.synchronize()
+            torch.cuda.current_stream().synchronize()   # not a device sync: the probe may still spin
             ends = time.time()
+            mhz = np.full((len(events), n_layers, NE - 1), np.nan, dtype=np.float32)
+            if probe is not None:
+                trace, marks, _ = probe.stop(len(events) * n_layers * NE)
+                mhz = stage_mhz(trace, marks, len(events), n_layers)
         st = np.stack([stage_ms(ev, n_layers) for ev in events])            # (passes, layers, 6)
         pass_ms = np.array([ev[0][0].elapsed_time(ev[-1][NE - 1]) for ev in events], dtype=np.float32)
         name = f'c{ci:03d}_{skew}_{imb}_{regime}_{data}_r{rep}'
         np.savez_compressed(os.path.join(args.out, f'{name}_rank{rank}.npz'),
                             stage_ms=st, stages=np.array(STAGES), pass_ms=pass_ms, pass_start=np.array(starts),
                             t_end=ends, rows=np.array(rows_all), nvml=smp.result['samples'],
-                            viol_ns=np.array(smp.result['viol_ns']))
+                            viol_ns=np.array(smp.result['viol_ns']), stage_mhz=mhz)
         viol_ms = (smp.result['viol_ns'][1] - smp.result['viol_ns'][0]) / 1e6
         busy = smp.result['samples']
         busy = busy[(busy[:, 0] >= starts[0]) & (busy[:, 0] <= ends)]
@@ -241,11 +269,12 @@ def main():
                 'sm_mhz_med': float(np.median(busy[:, 1])) if len(busy) else None,
                 'power_w_med': float(np.median(busy[:, 2]) / 1e3) if len(busy) else None,
                 'energy_j': float((busy[-1, 4] - busy[0, 4]) / 1e3) if len(busy) > 1 else None,
-                'nvml_samples': int(len(busy))}
+                'nvml_samples': int(len(busy)),
+                'stage_mhz_med': {s: float(np.nanmedian(mhz[:, :, i])) for i, s in enumerate(STAGES)} if probe is not None else None}
         allm = [None] * tp
         dist.all_gather_object(allm, mine)
         if rank == 0:
-            row = {'run': name, 'arm': 'tp', 'model': args.model, 'tp': tp, 'tokens': args.tokens, 'layers': n_layers,
+            row = {'run': name, 'arm': 'tp', 'wfmt': args.wfmt, 'probe': args.probe, 'model': args.model, 'tp': tp, 'tokens': args.tokens, 'layers': n_layers,
                    'skew': skew, 'imb': imb, 'regime': regime, 'data': data, 'rep': rep, 'passes': len(pass_ms),
                    'wall_s': ends - starts[0], 'ranks': allm}
             summ.write(json.dumps(row) + '\n'); summ.flush()
