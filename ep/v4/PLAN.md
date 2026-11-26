@@ -10,13 +10,15 @@ mqa_logits), sgl-deep-ep 0.1.2.post1 (ElasticBuffer), sgl-flash-mla 1.0.0, flash
 Cayenne copy: /scratch/garv901/scenhunt/sgl. Production kernels are taken from sglang/srt/models/deepseek_v4*.py.
 
 ## Batch
-8 GPUs x 16384 tokens = 131072 tokens/pass = 32 real prompts x 4096 tokens, prefill from position 0.
-EP8/DP8: rank r owns prompts 4r..4r+3. TP8: every rank processes all 32 prompts with 1/8 of the heads / columns.
+8 GPUs x 16384 tokens = 131072 tokens/pass = 8 real prompts x 16384 tokens, prefill from position 0.
+(16K, not 4K: at 4K the ratio-4 indexer has only 1024 compressed tokens to choose from, so top-1024 keeps all of them and
+the indexer prunes nothing. At 16K it keeps 1024 of up to 4096.)
+EP8/DP8: rank r owns prompt r. TP8: every rank processes all 8 prompts with 1/8 of the heads / columns.
 
 ## Trace (from the capture, on the VM at /work/trace/)
-meta.json: {"seq_len": 4096, "n_seqs": 32, "tokens": 131072, "source": ..., "compress_ratios": [...], "n_hash_layers": 3}
+meta.json: {"seq_len": 16384, "n_seqs": 8, "tokens": 131072, "source": ..., "compress_ratios": [...], "n_hash_layers": 3}
 token_ids.pt: (131072,) int32
-L{l:02d}.pt (l = 0..60), dict of CPU tensors, token order = prompt-major (prompt p tokens at p*4096..p*4096+4095):
+L{l:02d}.pt (l = 0..60), dict of CPU tensors, token order = prompt-major (prompt p tokens at p*16384..p*16384+16383):
   attn_in  (131072, 7168) bf16   input x of Attention.forward (after hc_pre and attn_norm)
   moe_in   (131072, 7168) bf16   input x of MoE.forward (after hc_pre and ffn_norm)
   topk_idx (131072, 6) int32     routed experts chosen by the gate (hash layers: tid2eid)
