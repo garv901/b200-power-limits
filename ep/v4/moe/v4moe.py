@@ -82,7 +82,7 @@ def load_shared(ck, L, i0=0, i1=I, dev='cuda'):
 
 
 def load_gate(ck, L, dev='cuda'):
-    g = {'w': ck.get(f'layers.{L}.ffn.gate.weight', dev)}
+    g = {'w': ck.get(f'layers.{L}.ffn.gate.weight', dev).to(torch.bfloat16)}
     if L < N_HASH:
         g['tid2eid'] = ck.get(f'layers.{L}.ffn.gate.tid2eid', dev).long()
     else:
@@ -118,7 +118,9 @@ class Router:
         self.last_live_ids = None
 
     def __call__(self, x, token_ids, ids_replay, w_replay):
-        sc = torch.nn.functional.softplus(torch.nn.functional.linear(x.float(), self.g['w'].float())).sqrt()
+        # SGLang MoEGate on CUDA: cuBLAS bf16 x bf16 -> fp32 router GEMM (linear_bf16_fp32)
+        from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+        sc = torch.nn.functional.softplus(linear_bf16_fp32(x, self.g['w'].to(torch.bfloat16))).sqrt()
         if 'tid2eid' in self.g:
             ids = self.g['tid2eid'][token_ids.long()]
         else:
