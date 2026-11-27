@@ -337,36 +337,73 @@ class V4Attention:
             if hasattr(SpeculativeAlgorithm, "from_string") else SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
         )
-        be = DeepseekV4AttnBackend(mr)
-        return pool, be, torch.cat(locs)
+        # one pool (KV, compressed KV, indexer K, compressor state) per prompt set; every backend (one per
+        # forward / chunk, as TboAttnBackend keeps one child backend per micro-batch) reads and writes it
+        return SimpleNamespace(pool=pool, mr=mr, locs=torch.cat(locs),
+                               make_backend=lambda: DeepseekV4AttnBackend(mr))
 
-    def _make_meta(self, seq_lens: List[int]):
+    # one runtime (pool) per (ratio, kernel heads, prompts), shared by the one-shot forward and all chunks
+    _SHARED_RT: Dict[tuple, SimpleNamespace] = {}
+
+    def _runtime(self, seq_lens: List[int]):
+        key = (self.ratio, self.kernel_num_heads, tuple(seq_lens))
+        if key not in V4Attention._SHARED_RT:
+            V4Attention._SHARED_RT[key] = self._make_runtime(list(seq_lens))
+        return V4Attention._SHARED_RT[key]
+
+    def _make_meta(self, seq_lens: List[int], chunk: Optional[tuple] = None, tbo: bool = False):
+        """Metadata of one SGLang prefill forward over `seq_lens` (full lengths).
+
+        chunk=(s, e) (single prompt only): an EXTEND forward of tokens s..e-1 with s tokens of prefix already
+        in the pool, i.e. seq_lens=[e], extend_seq_lens=[e-s], extend_prefix_lens=[s], out_cache_loc = the
+        prompt's slots s..e-1, positions s..e-1: what ScheduleBatch builds for the next chunk of a chunked
+        prefill, and what TboForwardBatchPreparer.derive_fields_related_to_seq_len_for_two_chunk builds for
+        the two children of a one-prompt TBO split (child_a: seq_lens=[s_split], child_b: prefix s_split).
+        tbo=True also sets tbo_parent_token_range like filter_batch does, which (indexer.py
+        _can_use_nonpaged_indexer) sends the indexer to the paged fp8_paged_mqa_logits path."""
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-        pool, be, out_cache_loc = self._make_runtime(seq_lens)
+        rt = self._runtime(seq_lens)
+        pool, be = rt.pool, rt.make_backend()
         dev = self.device
-        B = len(seq_lens)
-        T = sum(seq_lens)
-        seq = torch.tensor(seq_lens, dtype=torch.int64, device=dev)
-        start_loc = torch.cumsum(torch.tensor([0] + seq_lens[:-1], device=dev), 0).to(torch.int32)
+        if chunk is None:
+            full, ext, prefix = list(seq_lens), list(seq_lens), [0] * len(seq_lens)
+            out_cache_loc = rt.locs
+        else:
+            assert len(seq_lens) == 1, "chunked forward: one prompt per rank"
+            s, e = chunk
+            assert 0 <= s < e <= seq_lens[0]
+            full, ext, prefix = [e], [e - s], [s]
+            out_cache_loc = rt.locs[s:e]
+        B = len(full)
+        T = sum(ext)
+        seq = torch.tensor(full, dtype=torch.int64, device=dev)
+        ext_t = torch.tensor(ext, dtype=torch.int32, device=dev)
+        start_loc = torch.cumsum(torch.tensor([0] + ext[:-1], device=dev), 0).to(torch.int32)
         rpi = torch.arange(B, dtype=torch.int64, device=dev)
         fb = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND, batch_size=B, seq_lens=seq, seq_lens_cpu=torch.tensor(seq_lens),
-            extend_seq_lens=seq.to(torch.int32), extend_seq_lens_cpu=list(seq_lens), extend_start_loc=start_loc,
+            forward_mode=ForwardMode.EXTEND, batch_size=B, seq_lens=seq, seq_lens_cpu=torch.tensor(full),
+            extend_seq_lens=ext_t, extend_seq_lens_cpu=list(ext), extend_start_loc=start_loc,
+            extend_prefix_lens=torch.tensor(prefix, dtype=torch.int32, device=dev),
+            extend_prefix_lens_cpu=list(prefix),
             extend_num_tokens=T, req_pool_indices=rpi, out_cache_loc=out_cache_loc,
-            positions=torch.cat([torch.arange(L, device=dev) for L in seq_lens]),
-            _original_forward_mode=None, tbo_parent_token_range=None, encoder_swa_compress_rows=None,
-            input_ids=None, attn_cp_metadata=None,
+            positions=torch.cat([torch.arange(p, p + n, device=dev) for p, n in zip(prefix, ext)]),
+            _original_forward_mode=None,
+            tbo_parent_token_range=(chunk if (tbo and chunk is not None) else None),
+            encoder_swa_compress_rows=None, input_ids=None, attn_cp_metadata=None,
         )
+        # DeepseekV4AttnBackend._build_forward_metadata, prefill branch
         md = be.init_forward_metadata_prefill(
-            max_seq_len=max(seq_lens), req_pool_indices=rpi, seq_lens=seq, seq_lens_cpu=list(seq_lens),
-            out_cache_loc=out_cache_loc, num_tokens=T, extend_seq_lens=seq.to(torch.int32),
-            extend_seq_lens_cpu=list(seq_lens), extend_start_loc=start_loc, forward_batch=fb,
+            max_seq_len=max(full), req_pool_indices=rpi, seq_lens=seq, seq_lens_cpu=list(full),
+            out_cache_loc=out_cache_loc, num_tokens=T, extend_seq_lens=ext_t,
+            extend_seq_lens_cpu=list(ext), extend_start_loc=start_loc, forward_batch=fb,
         )
         be.forward_metadata = md
         layer = SimpleNamespace(layer_id=0, tp_q_head_num=self.kernel_num_heads, v_head_dim=HEAD_DIM)
-        return SimpleNamespace(pool=pool, be=be, fb=fb, md=md, layer=layer, T=T, seq_lens=list(seq_lens),
-                               positions=md.core_attn_metadata.positions)
+        positions = md.core_attn_metadata.positions
+        assert torch.equal(positions[:T].long(), fb.positions.long()), "metadata positions != extend positions"
+        return SimpleNamespace(pool=pool, be=be, fb=fb, md=md, layer=layer, T=T, seq_lens=list(full),
+                               positions=positions)
 
     def _groups(self, seq_lens: List[int]) -> List[List[int]]:
         """Pack prompts into forwards of <= max_forward_tokens (SGLang chunked prefill granularity)."""
@@ -385,16 +422,27 @@ class V4Attention:
     # (layers run one after another, as in a model; one pool per layer would cost GBs per layer in the 61-layer harness)
     _SHARED_META: Dict[tuple, list] = {}
 
-    def _metas(self, seq_lens: List[int]):
-        key = (self.ratio, self.kernel_num_heads, tuple(seq_lens))
+    def _metas(self, seq_lens: List[int], chunk: Optional[tuple] = None, tbo: bool = True):
+        key = (self.ratio, self.kernel_num_heads, tuple(seq_lens),
+               None if chunk is None else (tuple(chunk), bool(tbo)))
         if key not in V4Attention._SHARED_META:
-            V4Attention._SHARED_META[key] = [self._make_meta(g) for g in self._groups(list(seq_lens))]
+            if chunk is None:
+                V4Attention._SHARED_META[key] = [self._make_meta(g) for g in self._groups(list(seq_lens))]
+            else:
+                V4Attention._SHARED_META[key] = [self._make_meta(list(seq_lens), chunk=tuple(chunk), tbo=tbo)]
         return V4Attention._SHARED_META[key]
 
     # ---------------------------------------------------------------- forward
     @torch.inference_mode()
     def forward(self, x: torch.Tensor, seq_lens: List[int], idx_topk: Optional[torch.Tensor] = None,
-                mark: Optional[Callable[[int], None]] = None) -> torch.Tensor:
+                mark: Optional[Callable[[int], None]] = None, chunk: Optional[tuple] = None,
+                tbo: bool = True) -> torch.Tensor:
+        """x: the rows of this forward. chunk=None: all prompts from position 0 (T = sum(seq_lens)).
+        chunk=(s, e), seq_lens=[L]: rows s..e-1 of the one prompt of length L, as an EXTEND with prefix s;
+        chunks (0, s) .. (s', e) of the same layer must run in order (the prefix KV, compressed KV, indexer
+        K and compressor state are read from the pool the earlier chunks wrote). tbo=True: metadata of a
+        TBO child (paged indexer, as SGLang runs a two-chunk TBO split); tbo=False: a plain chunked-prefill
+        forward (non-paged indexer when the chunk has >= 8192 rows). idx_topk: rows of this forward."""
         from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
         from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
             sglang_per_token_group_quant_fp8_dsv4_wo_a,
@@ -402,9 +450,9 @@ class V4Attention:
         import deep_gemm
 
         mark = mark or (lambda k: None)
-        metas = self._metas(seq_lens)
+        metas = self._metas(seq_lens, chunk, tbo)
         T = x.shape[0]
-        assert T == sum(seq_lens) and x.dtype == torch.bfloat16
+        assert T == sum(m.T for m in metas) and x.dtype == torch.bfloat16
         H, G, KH = self.n_local_heads, self.n_local_groups, self.kernel_num_heads
         positions = torch.cat([m.positions for m in metas]) if len(metas) > 1 else metas[0].positions
 

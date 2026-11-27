@@ -148,7 +148,7 @@ def main():
         for d in (['real'] if need_real else []) + need_syn:
             att[d][l] = A.V4Attention(l, W, tp_rank=tp_rank, tp_size=tp_size, data=d, seed=a.seed)
             att[d][l].keep_live_choice = False
-            moe[d][l] = V.MoE(a.moe, l, V.variant(rb, d, seed=l), V.variant(sw, d, seed=l), gate, g, rank, N, S, tp=tp_size)
+            moe[d][l] = V.MoE('G1' if a.moe == 'G1L' else a.moe, l, V.variant(rb, d, seed=l), V.variant(sw, d, seed=l), gate, g, rank, N, S, tp=tp_size)
         del W, rb, sw
         torch.cuda.empty_cache()
         if l % 10 == 0:
@@ -199,6 +199,69 @@ def main():
             if tp:
                 dist.all_reduce(ym, group=g)
             ev[8].record(); mk(8)                                                    # edge 8: after m_ar
+
+    def run_pass_tbo(d, events, p):
+        """Full-layer two-batch overlap (SGLang TBO for DeepSeek prefill), EP8 + DeepEP/DeepGEMM (MoE objects of path G1).
+        Each rank's prompt is split into micro-batches A (tokens 0..S/2) and B (S/2..S); B's attention is the extend of a
+        chunked prefill (reads A's KV). Compute-stream order per layer:
+          [wait combine_A(l-1)] attn_A -> router/quant_A -> dispatch_A (async, comm stream)
+          [wait combine_B(l-1)] attn_B (overlaps dispatch_A) -> router/quant_B -> dispatch_B (async)
+          [wait dispatch_A] experts_A + shared_A (overlap dispatch_B) -> combine_A (async)
+          [wait dispatch_B] experts_B + shared_B (overlap combine_A) -> combine_B (async; overlaps the next layer's attn_A)
+        The layer inputs come from the trace, so the cross-layer waits are explicit (as the data dependency would be).
+        Expert GEMMs run on 148 - DeepEP comm SMs while a transfer is in flight.
+        Events per layer: 0 start, 1 after attn_A, 2 after attn_B, 3 after experts_A, 4 after experts_B (issue order), 5-8 = 4."""
+        import deep_gemm
+        h = S // 2
+        A, B = slice(0, h), slice(h, S)
+        pend = {'A': None, 'B': None}
+        for i, (c, l) in enumerate(items):
+            ev = events[i]
+            at, mo = pick(d, l)
+            xa, xm = inputs(d, l)
+            rp = idx[l].to(torch.int32) if l in idx else None
+            ep_ = V.MoE.ep_buffer(g, S)
+            if not hasattr(mo, 'comm_sms'):
+                try:
+                    mo.comm_sms = int(ep_.get_theoretical_num_sms(V.E, V.K))
+                except Exception:
+                    mo.comm_sms = 24
+            rx = xin[src[l]][1] if d == 'zero' else None
+            ev[0].record()
+            half = {}
+            for nm, sl in (('A', A), ('B', B)):
+                if pend[nm] is not None:
+                    pend[nm][0].current_stream_wait()                  # combine of this half in layer l-1
+                    pend[nm] = None                                    # (also releases the tensors it was reading)
+                ya = at.forward(xa[sl], seq_lens, idx_topk=None if rp is None else rp[sl], chunk=(sl.start, sl.stop))
+                ev[1 if nm == 'A' else 2].record()
+                ids_, w_ = mo.router(xm[sl] if rx is None else rx[sl], token_ids[sl], ids[l][sl], ws[l][sl])
+                xq, xs, ii, ww = mo._g1_quant(xm[sl], ids_, w_)
+                r, _, rw, hd, evd = mo._g1_dispatch(xq, xs, ii, ww, async_with_compute_stream=True, allocate_on_comm_stream=True)
+                half[nm] = (r, rw, hd, evd, sl)
+            old = deep_gemm.get_num_sms(); gsm = old - mo.comm_sms; deep_gemm.set_num_sms(gsm - gsm % 2)
+            try:
+                outs = {}
+                for nm in ('A', 'B'):
+                    r, rw, hd, evd, sl = half[nm]
+                    evd.current_stream_wait()
+                    y = mo._g1_expert(r, rw, hd)
+                    sh = mo.shared(xm[sl])
+                    o, _, evc = ep_.combine(y, handle=hd, async_with_compute_stream=True, allocate_on_comm_stream=True)
+                    pend[nm] = (evc, y, r, rw, hd, o)                  # keep inputs alive until the async combine is done
+                    outs[nm] = (o, sh)
+                    ev[3 if nm == 'A' else 4].record()
+            finally:
+                deep_gemm.set_num_sms(old)
+            for k in (5, 6, 7, 8):
+                ev[k].record()
+        for nm in ('A', 'B'):                                          # drain the last layer's combines
+            if pend[nm] is not None:
+                pend[nm][0].current_stream_wait()
+
+    if a.moe == 'G1L':
+        assert not tp and S % 2 == 0
+        run_pass = run_pass_tbo
 
     # warm-up: every data mode, every distinct module once (JIT, autotune)
     for d in datas:
