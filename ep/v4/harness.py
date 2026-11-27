@@ -126,11 +126,16 @@ def main():
     i0, i1 = (rank * V.I // N, (rank + 1) * V.I // N) if tp else (0, V.I)
     tp_rank, tp_size = (rank, N) if tp else (0, 1)
     att, moe = {d: {} for d in datas}, {d: {} for d in datas}
-    ref = {4: next(l for l in Ls if ratios[l] == 4), 128: next(l for l in Ls if ratios[l] == 128)}
+    # synthetic (urand/zero) modules come from one non-hash layer per compress ratio; the ROUTER used in every mode is the
+    # real-mode router of the layer's weight source (2026-11-27 fix, found by the GPT audit: refs were layers 0 and 2, i.e.
+    # hash-routed layers, so zero runs did a tid2eid gather instead of the real top-6 and the m_router stage was 4x shorter)
+    ref = {4: next(l for l in Ls if ratios[l] == 4 and l >= V.N_HASH), 128: next(l for l in Ls if ratios[l] == 128 and l >= V.N_HASH)}
     wl = {}
-    for rr in (4, 128):
-        cand = [l for l in Ls if ratios[l] == rr]
-        k = max(1, round(a.weight_layers * len(cand) / len(Ls)))
+    groups = {}
+    for l in Ls:
+        groups.setdefault((ratios[l], l < V.N_HASH), []).append(l)
+    for (rr, hsh), cand in groups.items():
+        k = max(1, round(a.weight_layers * len(cand) / len(Ls))) if not hsh else len(cand)
         chosen = [cand[int(round(i))] for i in np.linspace(0, len(cand) - 1, min(k, len(cand)))]
         for l in cand:
             wl[l] = min(chosen, key=lambda j: abs(j - l))
@@ -157,6 +162,9 @@ def main():
         if d == 'real':
             return att[d][wsrc[l]], moe[d][wsrc[l]]
         return att[d][ref[ratios[l]]], moe[d][ref[ratios[l]]]
+
+    def router_of(l):
+        return moe['real'][wsrc[l]].router if 'real' in moe and wsrc[l] in moe['real'] else pick(datas[0], l)[1].router
     log(f'modules built {time.time() - t0:.0f} s, mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB '
         f'(max {torch.cuda.max_memory_allocated() / 2**30:.1f})')
 
@@ -195,7 +203,7 @@ def main():
                     ev[cnt[0]].record(); mk(cnt[0]); cnt[0] += 1
             rx = xin[src[l]][1][cs] if (d == 'zero' and not a.no_replay) else None
             ym = mo.forward(xm, token_ids[cs], None if a.no_replay else ids[l][cs], None if a.no_replay else ws[l][cs], mark=mmark,
-                            router_x=rx)                  # edges 6, 7
+                            router_x=rx, router=router_of(l))                  # edges 6, 7
             if tp:
                 dist.all_reduce(ym, group=g)
             ev[8].record(); mk(8)                                                    # edge 8: after m_ar
@@ -235,7 +243,7 @@ def main():
                     pend[nm] = None                                    # (also releases the tensors it was reading)
                 ya = at.forward(xa[sl], seq_lens, idx_topk=None if rp is None else rp[sl], chunk=(sl.start, sl.stop))
                 ev[1 if nm == 'A' else 2].record()
-                ids_, w_ = mo.router(xm[sl] if rx is None else rx[sl], token_ids[sl], ids[l][sl], ws[l][sl])
+                ids_, w_ = router_of(l)(xm[sl] if rx is None else rx[sl], token_ids[sl], ids[l][sl], ws[l][sl])
                 xq, xs, ii, ww = mo._g1_quant(xm[sl], ids_, w_)
                 r, _, rw, hd, evd = mo._g1_dispatch(xq, xs, ii, ww, async_with_compute_stream=True, allocate_on_comm_stream=True)
                 half[nm] = (r, rw, hd, evd, sl)
