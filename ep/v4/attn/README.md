@@ -137,6 +137,92 @@ that choose (rows past position 4096) have the same set as with real data. Rows 
 candidates take all of them in every mode. With replay, the attention reads exactly the recorded
 positions in every mode.
 
+## Chunked prefill: prefix + extend (for two-batch overlap), 2026-11-26
+
+```python
+out_a = att.forward(x[:8192], [16384], idx_topk=rp[:8192], mark=m, chunk=(0, 8192))      # prefix 0
+out_b = att.forward(x[8192:], [16384], idx_topk=rp[8192:], mark=m, chunk=(8192, 16384))  # prefix 8192 in the pool
+```
+- `seq_lens=[L]` is the full prompt (one prompt per rank). `chunk=(s, e)` runs rows s..e-1 as an EXTEND
+  with `seq_lens=[e]`, `extend_seq_lens=[e-s]`, `extend_prefix_lens=[s]`, `out_cache_loc` = the prompt's
+  slots s..e-1, positions s..e-1. These are the fields `TboForwardBatchPreparer.derive_fields_related_to_seq_len_for_two_chunk`
+  (`batch_overlap/two_batch_overlap.py`) builds for the two children of a one-prompt TBO split, and the
+  fields the scheduler builds for the next chunk of a chunked prefill. The metadata comes from SGLang's own
+  `init_forward_metadata_prefill` (the `_build_forward_metadata` prefill branch). The prefix SWA KV, the
+  compressed KV, the indexer K and the compressor state (`kv_score` ring, `CompressorPrefillPlan`) are
+  whatever chunk A wrote into the shared pool. There is no copy and no re-implementation.
+- `tbo=True` (the default) sets `tbo_parent_token_range=(s, e)`, as `filter_batch` does for TBO children.
+  In SGLang this sends the indexer to the **paged** `fp8_paged_mqa_logits` path
+  (`indexer.py::_can_use_nonpaged_indexer` rejects TBO children). `tbo=False` is a plain chunked-prefill
+  forward, which uses the non-paged `fp8_mqa_logits` when the chunk has ≥ 8192 rows (the one-shot path).
+  The numerics are identical; only stage 2 timing differs (below).
+- Chunks of one layer must run in order (A, then B), with no other forward of the same ratio in between.
+  The pool is shared by every layer of that ratio. The harness order (A then B of layer l, then layer l+1)
+  is fine. `_SHARED_RT` holds one pool per (ratio, kernel heads, seq_lens), shared by the one-shot and
+  chunk metadata. `_SHARED_META` is keyed by chunk and tbo too, and each entry has its own backend
+  object (as `TboAttnBackend` keeps one child backend per micro-batch).
+- `idx_topk` holds the rows of the chunk. Each value is a compressed index within the prompt, as before,
+  so `rp[s:e]` of the one-shot trace is the replay input for chunk (s, e).
+- Nothing is approximated beyond the one-shot module. Fields that are not used on this path (CP, hisparse,
+  CUDA-graph prefill, spec decode) are left at their defaults. The run is TP1 only (the TP path is
+  unchanged but was not tested with chunks).
+
+### Validation: 1× B200 Lor VM sbx_01M8DFXG1MBSEWSW392V18BMWN, driver 620.70.06, 1000 W (cayenne had no 1-GPU slot for ~3 h); real weights
+`check_chunk.py LAYER` gives the numerics and the timing. The raw outputs are in `results/chunk_vm_run2/`
+(final run) and `results/chunk_vm_run1/` (the same checks without the two controls added later). The
+input is x = randn, RMS-normalised, times the layer's real `attn_norm`, T = 16384.
+
+| check | L10 (c4) | L11 (c128) |
+|---|---|---|
+| A+B vs one-shot, same indexer choice replayed (split 8192, 8190, 8100; tbo and chunked) | **bitwise equal** | **bitwise equal** |
+| A+B vs one-shot, each with its live indexer (rel. L2) | 0.0117 | 0 (bitwise) |
+| baseline: one-shot vs one-shot rerun, live indexer (rel. L2) | 0.0117 | 0 |
+| live indexer, chunk B rows vs one-shot rows 8192.. (8192 rows that choose): identical sets | 100% (Jaccard 1.0) | n/a |
+| live indexer, chunk A rows vs one-shot (4093 rows that choose): identical sets | 100% | n/a |
+| A+B vs DeepSeek reference (`ref_torch.py`), live (one-shot: same) | 0.1437 (0.1437) | 0.0370 (0.0370) |
+| negative control: chunk A on another prefix (shuffled rows), then B: B rel. err | 0.55 (rows 8192..8319: 0.66) | 0.076 (rows 8192..8319: 0.52) |
+| stale-pool control: pool filled by a one-shot on other data, then A, B (splits 8192/8190/8100) | bitwise equal | bitwise equal |
+| zero weights + zero x, live and replayed, tbo and chunked: NaN | none | none |
+
+How to read the table:
+- The live-indexer gap on c4 is not chunking error. The top-k sets are identical, but the kernel's output
+  order is not deterministic: only 25% of rows have the same order in two one-shot runs, and the order
+  changes the FlashMLA accumulation. Two one-shot runs differ by the same 1.17%. With the order fixed
+  (replay), chunked = one-shot bit for bit.
+- Splits 8190 (not a multiple of 4) and 8100 (not a multiple of 128) leave a partial compression window
+  in the compressor state at the boundary. Bitwise equality there checks the state carry-over. On c128
+  every row past 8192 reads compressed token 63, which straddles split 8100. The stale-pool control
+  shows that B reads only what A wrote, not leftovers from an earlier one-shot of the same x. The
+  negative control shows that B really depends on the prefix: the first 128 rows of B (window across
+  the boundary) move most.
+
+### Timing, ms per layer (one B200, no cap, 2 s loops, A then B back to back, one-shot real choice replayed)
+Stages: 1 proj, 2 indexer + compressor, 3 sparse attention, 4 O-proj.
+
+| layer, data | forward | 1 | 2 | 3 | 4 | total | ÷ one-shot |
+|---|---|---|---|---|---|---|---|
+| L10 c4, real | one-shot | 2.20 | 1.68 | 4.13 | 3.80 | 11.81 | |
+| | TBO A / B | 1.12 / 1.12 | 0.93 / 1.12 | 1.85 / 2.27 | 1.92 / 1.92 | 5.82 / 6.43 | |
+| | TBO A+B | 2.23 | 2.05 | 4.12 | 3.85 | 12.25 | 1.037 |
+| | chunked A+B | 2.23 | 1.76 | 4.11 | 3.84 | 11.94 | 1.011 |
+| L10 c4, zero | one-shot | 1.83 | 1.63 | 3.08 | 2.80 | 9.35 | |
+| | TBO A / B | 0.94 / 0.94 | 0.78 / 1.17 | 1.40 / 1.72 | 1.44 / 1.44 | 4.56 / 5.27 | |
+| | TBO A+B | 1.87 | 1.96 | 3.12 | 2.89 | 9.84 | 1.052 |
+| | chunked A+B | 1.87 | 1.72 | 3.12 | 2.89 | 9.60 | 1.026 |
+| L11 c128, real | one-shot | 2.26 | 0.22 | 1.38 | 3.95 | 7.81 | |
+| | TBO A / B | 1.14 / 1.14 | 0.12 / 0.12 | 0.66 / 0.72 | 1.99 / 1.98 | 3.90 / 3.96 | |
+| | TBO A+B (chunked: 7.90) | 2.28 | 0.23 | 1.38 | 3.97 | 7.87 | 1.008 |
+| L11 c128, zero | one-shot | 1.83 | 0.16 | 1.01 | 2.80 | 5.80 | |
+| | TBO A / B | 0.94 / 0.94 | 0.09 / 0.09 | 0.49 / 0.53 | 1.44 / 1.44 | 2.96 / 3.00 | |
+| | TBO A+B (chunked: 5.96) | 1.87 | 0.17 | 1.02 | 2.88 | 5.96 | 1.027 |
+
+- B is the heavier half on c4 (stage 2: B's rows score 2048–4096 prefix + new compressed tokens; stage 3:
+  more rows reach the 1024 top-k). On c128, B's stage 3 is about 9% longer (more compressed tokens per row).
+- On c4 the TBO path's stage 2 costs 0.29 ms more than plain chunks (real data). The paged indexer is
+  slower than the non-paged one SGLang uses for an un-split ≥ 8192-row prefill. This is real SGLang TBO
+  behaviour, so `tbo=True` stays the default.
+- Run 1 (`results/chunk_vm_run1/`) matches within 0.03 ms per stage.
+
 ## Data-dependent work in the attention path
 - **Indexer top-k** (`topk_transform_paged_v2`, radix select): the histogram passes are fixed, but the
   tie resolution depends on the values. All-zero logits take the dedicated "zero-bin ties" path. Many
@@ -164,6 +250,11 @@ positions in every mode.
 - `check_numerics.py LAYER T [tp...]`: numerics, indexer agreement and the TP-sum check.
 - `bench.py LAYER [--tp 8 --nprompts 8]`: timing for each sub-stage, FLOPs, and the zero-input indexer demo.
 - `smoke.py`: a quick forward run.
+- `check_chunk.py LAYER [--split 8192] [--extra-splits 8190,8100] [--out f.json]`: chunked-prefill numerics,
+  controls and timing (see the chunked-prefill section). `run_chunk.sbatch` runs it on cayenne (it was not
+  used: no 1-GPU slot). On a VM: `python3 -m venv` + `pip install sglang==0.5.23`, add the venv `bin` to
+  PATH (the JIT needs `ninja`), and put shards 12 and 13 under
+  `/scratch/hf/hub/models--deepseek-ai--DeepSeek-V4-Pro/snapshots/<rev>/`.
 - `run_validation.sbatch`: the job that produced `results/val_25719.{log,jsonl}`.
 - Not verified: Hopper / SM120 paths, layers with ratio 0, prompts that are not multiples of 4 / 128
   (they should work, since SGLang's planners handle remainders, but were not tested), and the paged

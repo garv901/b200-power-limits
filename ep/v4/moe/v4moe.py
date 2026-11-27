@@ -288,8 +288,12 @@ class MoE:
 
     def _g1_dispatch(self, xq, xs, ids, w, **kw):
         ep = MoE.ep_buffer(self.group, self.T_max)
+        # do_cpu_sync=True is DeepEP's default (exact receive counts from the host, exactly sized expert buffers).
+        # With False, every dispatch sizes its buffers for the worst case (8 ranks x 16384 x 6 rows, 11.4 GB for the L2
+        # output), and the two in-flight micro-batches of G1tbo / G1L ran out of memory and thrashed the allocator
+        # (G1tbo pass 8 s instead of ~1.3 s, run dbo1, 2026-11-27).
         return ep.dispatch((xq, xs), topk_idx=ids, topk_weights=w, num_experts=E, expert_alignment=self.align,
-                           do_cpu_sync=False, do_handle_copy=False, do_expand=True, use_tma_aligned_col_major_sf=True, **kw)
+                           do_cpu_sync=True, do_handle_copy=False, do_expand=True, use_tma_aligned_col_major_sf=True, **kw)
 
     def _G1tbo(self, x, ids, w):
         """SGLang-style two-batch overlap inside the MoE (megamoe/bench.py PathG1tbo + shared expert): the tokens are split
