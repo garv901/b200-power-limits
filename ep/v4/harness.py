@@ -109,8 +109,11 @@ def main():
         if data == 'real':
             return xin[src[l]]
         if data == 'zero':
-            z = inputs.zero = getattr(inputs, 'zero', torch.zeros(T, V.H, dtype=torch.bfloat16, device='cuda'))
-            return z, z
+            # allocate once (2026-11-27 fix: getattr(..., torch.zeros(...)) built and zero-filled a new T x H tensor on
+            # every call, i.e. a 1.9 GB memset per TP layer-chunk outside the stage marks, slowing only the zero runs)
+            if not hasattr(inputs, 'zero'):
+                inputs.zero = torch.zeros(T, V.H, dtype=torch.bfloat16, device='cuda')
+            return inputs.zero, inputs.zero
         if not hasattr(inputs, 'ur'):
             gen = torch.Generator(device='cuda'); gen.manual_seed(77 + rank)
             inputs.ur = {j: tuple((torch.randn(T, V.H, device='cuda', generator=gen) * rms[j][k]).to(torch.bfloat16) for k in (0, 1))
