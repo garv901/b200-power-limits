@@ -42,6 +42,10 @@ def parse():
                    help='distinct real-weight layers on GPU; layer l uses the nearest one with the same compress ratio '
                         '(routing / indexer replay stay per layer). Memory: TP8 cannot hold 61 layers plus its workspace.')
     p.add_argument('--no-replay', action='store_true', help='demo only: live router / indexer choices (what naive zero data does)')
+    p.add_argument('--profile-runs', type=int, default=0,
+                   help='per data mode: stream 6 s to reach steady state, then profile one pass (torch.profiler, CUPTI) and '
+                        'report GPU kernel busy time (union of kernel intervals) vs wall time, i.e. how much of the pass is '
+                        'GPU idle waiting for the CPU')
     p.add_argument('--probe', type=int, default=0, help='1: probe on in every run')
     p.add_argument('--probe-runs', type=int, default=0, help='after the timed runs, this many extra runs per data mode with the probe on')
     p.add_argument('--seed', type=int, default=0)
@@ -268,6 +272,42 @@ def main():
             log(f'{ci + 1}/{len(configs)} {name}: passes {len(pass_ms)} pass ms max {max(m["pass_ms_med"] for m in allm):.1f} '
                 f'[{min(m["pass_ms_med"] for m in allm):.1f}] stages r0 {{{", ".join(f"{k}: {v:.0f}" for k, v in s0.items())}}} '
                 f'viol ms {[round(m["viol_ms"]) for m in allm]}')
+    for d in (datas if a.profile_runs else []):
+        from torch.profiler import profile, ProfilerActivity
+        torch.cuda.synchronize(); dist.barrier(); time.sleep(a.rest_s)
+        t_end = time.time() + 6.0
+        while True:
+            ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in range(NI)]
+            run_pass(d, ev, 0)
+            stop = torch.tensor([1 if time.time() >= t_end else 0], device='cuda'); dist.all_reduce(stop)
+            if stop.item():
+                break
+        ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in range(NI)]
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            run_pass(d, ev, 0)
+            torch.cuda.synchronize()
+        wall = ev[0][0].elapsed_time(ev[-1][NE - 1])
+        iv = sorted((e.time_range.start, e.time_range.end) for e in prof.events()
+                    if e.device_type.name == 'CUDA' and e.time_range.end > e.time_range.start)
+        busy, cs_, ce_ = 0.0, None, None
+        for st_, en_ in iv:
+            if cs_ is None or st_ > ce_:
+                if cs_ is not None:
+                    busy += ce_ - cs_
+                cs_, ce_ = st_, en_
+            else:
+                ce_ = max(ce_, en_)
+        if cs_ is not None:
+            busy += ce_ - cs_
+        span = (iv[-1][1] - iv[0][0]) / 1e3 if iv else 0
+        res = {'rank': rank, 'data': d, 'wall_ms': wall, 'gpu_busy_ms': busy / 1e3, 'kernel_span_ms': span, 'n_kernels': len(iv)}
+        allr = [None] * N
+        dist.all_gather_object(allr, res)
+        if rank == 0:
+            with open(os.path.join(a.out, 'profile.jsonl'), 'a') as f:
+                for r_ in allr:
+                    f.write(json.dumps(r_) + '\n')
+            log(f'profile {d}: wall {wall:.0f} ms, GPU busy {[round(r_["gpu_busy_ms"]) for r_ in allr]} ms, kernels {len(iv)}')
     V.MoE.destroy_buffers()
     dist.barrier(); dist.destroy_process_group()
 
