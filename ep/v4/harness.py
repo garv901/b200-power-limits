@@ -38,6 +38,9 @@ def parse():
     p.add_argument('--rested-passes', type=int, default=2)
     p.add_argument('--repeats', type=int, default=2)
     p.add_argument('--input-layers', type=int, default=4, help='distinct captured hidden-state layers kept on GPU (cycled)')
+    p.add_argument('--weight-layers', type=int, default=16,
+                   help='distinct real-weight layers on GPU; layer l uses the nearest one with the same compress ratio '
+                        '(routing / indexer replay stay per layer). Memory: TP8 cannot hold 61 layers plus its workspace.')
     p.add_argument('--probe', type=int, default=0, help='1: probe on in every run')
     p.add_argument('--probe-runs', type=int, default=0, help='after the timed runs, this many extra runs per data mode with the probe on')
     p.add_argument('--seed', type=int, default=0)
@@ -111,8 +114,17 @@ def main():
     tp_rank, tp_size = (rank, N) if tp else (0, 1)
     att, moe = {d: {} for d in datas}, {d: {} for d in datas}
     ref = {4: next(l for l in Ls if ratios[l] == 4), 128: next(l for l in Ls if ratios[l] == 128)}
+    wl = {}
+    for rr in (4, 128):
+        cand = [l for l in Ls if ratios[l] == rr]
+        k = max(1, round(a.weight_layers * len(cand) / len(Ls)))
+        chosen = [cand[int(round(i))] for i in np.linspace(0, len(cand) - 1, min(k, len(cand)))]
+        for l in cand:
+            wl[l] = min(chosen, key=lambda j: abs(j - l))
+    wsrc = wl
+    log(f'real-weight layers: {sorted(set(wl.values()))}')
     for l in Ls:
-        need_real = 'real' in datas
+        need_real = 'real' in datas and wl[l] == l
         need_syn = [d for d in datas if d != 'real'] if l in ref.values() else []
         if not need_real and not need_syn:
             continue
@@ -128,7 +140,10 @@ def main():
         torch.cuda.empty_cache()
         if l % 10 == 0:
             log(f'built layer {l}, mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB, {time.time() - t0:.0f} s')
-    pick = lambda d, l: (att[d][l], moe[d][l]) if l in att[d] else (att[d][ref[ratios[l]]], moe[d][ref[ratios[l]]])
+    def pick(d, l):
+        if d == 'real':
+            return att[d][wsrc[l]], moe[d][wsrc[l]]
+        return att[d][ref[ratios[l]]], moe[d][ref[ratios[l]]]
     log(f'modules built {time.time() - t0:.0f} s, mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB '
         f'(max {torch.cuda.max_memory_allocated() / 2**30:.1f})')
 
