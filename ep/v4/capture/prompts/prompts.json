@@ -1,0 +1,96 @@
+{
+ "seq_len": 16384,
+ "n_seqs": 8,
+ "recipe": "[BOS] + tokenizer.encode(doc_text, add_special_tokens=False)[:16383], document start (char 0), no chat template",
+ "tokenizer": "deepseek-ai/DeepSeek-V4-Pro tokenizer.json",
+ "prompts": [
+  {
+   "prompt": 0,
+   "source": "PG-19 test (emozilla/pg19 data/test-00000-of-00001-29a571947c0b5ccc.parquet) row 18: Jennie Gerhardt by Theodore Dreiser (1911), url http://www.gutenberg.org/ebooks/28988",
+   "doc_chars": 721857,
+   "doc_tokens": 173304,
+   "start_char": 0,
+   "end_char_approx": 68980,
+   "bos": 0,
+   "text_sha256": "8efc3c261f1df059c79cb6ce041cc2c84288de652ad8d6d2914c8e598a1da624",
+   "head": "\n\n\n\nProduced by James Adcock. Special thanks to The Internet\nArchive: American Libraries, and Project Gutenberg Australi"
+  },
+  {
+   "prompt": 1,
+   "source": "PG-19 test (emozilla/pg19 data/test-00000-of-00001-29a571947c0b5ccc.parquet) row 43: The Wonders Of Instinct by J. H. Fabre (1918), url http://www.gutenberg.org/ebooks/3754",
+   "doc_chars": 498967,
+   "doc_tokens": 119429,
+   "start_char": 0,
+   "end_char_approx": 66093,
+   "bos": 0,
+   "text_sha256": "b36a8ad66238edc05a1ea6ae27de504fce2f2b83ff3c6efe87fd495d4392998d",
+   "head": "\n\n\n\nProduced by an anonymous Project Gutenberg volunteer. HTML\nversion by Al Haines.\n\n\n\n\n\n\n\n\n\n\nTHE WONDERS OF INSTINCT\n\n"
+  },
+  {
+   "prompt": 2,
+   "source": "PG-19 test (emozilla/pg19 data/test-00000-of-00001-29a571947c0b5ccc.parquet) row 65: The Growth of the English Constitution by Edward A. Freeman (1873), url http://www.gutenberg.org/ebooks/47068",
+   "doc_chars": 340489,
+   "doc_tokens": 82871,
+   "start_char": 0,
+   "end_char_approx": 70065,
+   "bos": 0,
+   "text_sha256": "d36a780edc3461ca2e0c9fa8b956448bfc523b33eb2342500a0f604ab1003645",
+   "head": "\n\n\n\nProduced by Greg Bergquist, Turgut Dincer and the Online\nDistributed Proofreading Team at http://www.pgdp.net (This\n"
+  },
+  {
+   "prompt": 3,
+   "source": "PG-19 test (emozilla/pg19 data/test-00000-of-00001-29a571947c0b5ccc.parquet) row 49: The Leavenworth Case by Anna Katharine Green (1878), url http://www.gutenberg.org/ebooks/4047",
+   "doc_chars": 610921,
+   "doc_tokens": 148693,
+   "start_char": 0,
+   "end_char_approx": 67196,
+   "bos": 0,
+   "text_sha256": "2f22199045a05c62731ecb92eab417e54bd92d1b0d7d0d0c68ed27e4c8bd7467",
+   "head": "\n\n\nProduced by David Moynihan, and David Widger\n\n\n\nTHE LEAVENWORTH CASE\n\nBy Anna Katherine Green\n\n\n\nCONTENTS\n\n\nBOOK I. \u00a0"
+  },
+  {
+   "prompt": 4,
+   "source": "code: CPython Objects/unicodeobject.c (v3.13.0): https://raw.githubusercontent.com/python/cpython/v3.13.0/Objects/unicodeobject.c",
+   "doc_chars": 471722,
+   "doc_tokens": 132336,
+   "start_char": 0,
+   "end_char_approx": 55957,
+   "bos": 0,
+   "text_sha256": "1e2c735d869bfed49957acccd5b0b7c8013e1350d7cbc4f55d379fa8f055c44d",
+   "head": "/*\n\nUnicode implementation based on original code by Fredrik Lundh,\nmodified by Marc-Andre Lemburg <mal@lemburg.com>.\n\nM"
+  },
+  {
+   "prompt": 5,
+   "source": "code: Linux mm/page_alloc.c (v6.12): https://raw.githubusercontent.com/torvalds/linux/v6.12/mm/page_alloc.c",
+   "doc_chars": 202777,
+   "doc_tokens": 61320,
+   "start_char": 0,
+   "end_char_approx": 55916,
+   "bos": 0,
+   "text_sha256": "55a8c09ee0fb9f64bef126ce9645bac9b77e440476d50cf80b43df3c3ae503eb",
+   "head": "// SPDX-License-Identifier: GPL-2.0-only\n/*\n *  linux/mm/page_alloc.c\n *\n *  Manages the free list, the system allocates"
+  },
+  {
+   "prompt": 6,
+   "source": "technical: RFC 9110 HTTP Semantics (txt): https://www.rfc-editor.org/rfc/rfc9110.txt",
+   "doc_chars": 502907,
+   "doc_tokens": 118270,
+   "start_char": 0,
+   "end_char_approx": 69008,
+   "bos": 0,
+   "text_sha256": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+   "head": "\ufeff\n\n\n\nInternet Engineering Task Force (IETF)                  R. Fielding, Ed.\nRequest for Comments: 9110                "
+  },
+  {
+   "prompt": 7,
+   "source": "technical: RFC 9000 QUIC (txt): https://www.rfc-editor.org/rfc/rfc9000.txt",
+   "doc_chars": 403426,
+   "doc_tokens": 93463,
+   "start_char": 0,
+   "end_char_approx": 70806,
+   "bos": 0,
+   "text_sha256": "f88aae47f8b18e102024916e975e919201d8dde689cba79b01079eaedd402e22",
+   "head": "\ufeff\n\n\n\nInternet Engineering Task Force (IETF)                   J. Iyengar, Ed.\nRequest for Comments: 9000                "
+  }
+ ]
+}

@@ -41,6 +41,7 @@ def parse():
     p.add_argument('--weight-layers', type=int, default=16,
                    help='distinct real-weight layers on GPU; layer l uses the nearest one with the same compress ratio '
                         '(routing / indexer replay stay per layer). Memory: TP8 cannot hold 61 layers plus its workspace.')
+    p.add_argument('--no-replay', action='store_true', help='demo only: live router / indexer choices (what naive zero data does)')
     p.add_argument('--probe', type=int, default=0, help='1: probe on in every run')
     p.add_argument('--probe-runs', type=int, default=0, help='after the timed runs, this many extra runs per data mode with the probe on')
     p.add_argument('--seed', type=int, default=0)
@@ -162,7 +163,7 @@ def main():
             mk = (lambda j, b=base: probe.mark(b + j)) if cur['probe'] else (lambda j: None)
             at, mo = pick(d, l)
             xa, xm = inputs(d, l)
-            rp = idx[l].to(torch.int32) if l in idx else None
+            rp = idx[l].to(torch.int32) if (l in idx and not a.no_replay) else None
             ev[0].record(); mk(0)
             cnt = [1]
 
@@ -178,7 +179,7 @@ def main():
             def mmark(j):
                 if j:
                     ev[cnt[0]].record(); mk(cnt[0]); cnt[0] += 1
-            ym = mo.forward(xm, token_ids, ids[l], ws[l], mark=mmark)                  # edges 6, 7
+            ym = mo.forward(xm, token_ids, None if a.no_replay else ids[l], None if a.no_replay else ws[l], mark=mmark)                  # edges 6, 7
             if tp:
                 dist.all_reduce(ym, group=g)
             ev[8].record(); mk(8)                                                    # edge 8: after m_ar

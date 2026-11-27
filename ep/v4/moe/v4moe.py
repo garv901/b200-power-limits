@@ -128,6 +128,8 @@ class Router:
         w = sc.gather(1, ids)
         w = w / w.sum(-1, keepdim=True).clamp(min=1e-20) * ROUTE_SCALE
         self.last_live_ids = ids
+        if ids_replay is None:        # live routing (only for the zero-data demo)
+            return ids, w.float()
         return ids_replay, w_replay   # the replayed choice (identical in every data mode)
 
 

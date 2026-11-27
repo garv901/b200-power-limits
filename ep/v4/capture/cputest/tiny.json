@@ -1,0 +1,9 @@
+{
+    "vocab_size": 1024, "dim": 256, "moe_inter_dim": 128, "n_layers": 5, "n_hash_layers": 2, "n_heads": 16,
+    "n_routed_experts": 8, "n_shared_experts": 1, "n_activated_experts": 2, "score_func": "sqrtsoftplus",
+    "route_scale": 2.5, "swiglu_limit": 10.0, "q_lora_rank": 128, "head_dim": 128, "rope_head_dim": 64,
+    "o_groups": 4, "o_lora_rank": 64, "window_size": 16, "original_seq_len": 256, "rope_theta": 10000,
+    "rope_factor": 16, "beta_fast": 32, "beta_slow": 1, "index_n_heads": 4, "index_head_dim": 64, "index_topk": 32,
+    "hc_mult": 4, "hc_sinkhorn_iters": 20, "dtype": "bf16", "scale_fmt": null, "expert_dtype": null,
+    "scale_dtype": "fp32", "compress_rope_theta": 160000, "compress_ratios": [128, 128, 4, 128, 4, 0]
+}
