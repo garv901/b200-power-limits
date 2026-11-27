@@ -40,7 +40,7 @@ def _die_with_parent():
         os._exit(0)
 
 
-def _run(bus, period_s, stop, out_q, max_samples):
+def _run(bus, period_s, stop, out_q, max_samples, ready=None):
     _die_with_parent()
     import pynvml as N
     N.nvmlInit()
@@ -67,6 +67,8 @@ def _run(bus, period_s, stop, out_q, max_samples):
             e, t_e = N.nvmlDeviceGetTotalEnergyConsumption(h), t
         buf[n] = (t, clk, pw, rs, e)
         n += 1
+        if n == 1 and ready is not None:
+            ready.set()
         next_t += period_s
         d = next_t - time.perf_counter()
         if d > 0:
@@ -91,10 +93,13 @@ class Sampler:
 
     def __enter__(self):
         ctx = mp.get_context('spawn')
-        self.stop, self.q = ctx.Event(), ctx.Queue()
-        self.p = ctx.Process(target=_run, args=(self.bus, self.period_s, self.stop, self.q, self.max_samples), daemon=True)
+        self.stop, self.q, self.ready = ctx.Event(), ctx.Queue(), ctx.Event()
+        self.p = ctx.Process(target=_run, args=(self.bus, self.period_s, self.stop, self.q, self.max_samples, self.ready), daemon=True)
         self.p.start()
-        time.sleep(0.2)  # let the sampler take its first samples before the work starts
+        # spawn re-imports the parent's main module (torch etc.), which can take seconds: wait for the first sample
+        # (2026-11-26: with a fixed 0.2 s sleep, short runs on the 8-GPU VM got no samples at all)
+        self.ready.wait(timeout=120)
+        time.sleep(0.2)
         return self
 
     def __exit__(self, *exc):

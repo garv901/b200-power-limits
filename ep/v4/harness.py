@@ -188,7 +188,7 @@ def main():
         torch.cuda.synchronize(); dist.barrier()
         time.sleep(a.rest_s)
         events, starts = [], []
-        with Sampler(0, max_s=a.stream_s + a.rest_s * (a.rested_passes + 1) + 120) as smp:
+        with Sampler(torch.cuda.current_device(), max_s=a.stream_s + a.rest_s * (a.rested_passes + 1) + 120) as smp:
             cur['probe'] = use_probe
             if use_probe:
                 probe.start()
