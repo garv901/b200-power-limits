@@ -6,3 +6,4 @@ data/clock_domains/*
 !data/clock_domains/README.md
 logs/
 __pycache__/
+ep/harness/libprobe.so
