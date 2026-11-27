@@ -7,6 +7,7 @@ nvidia-smi --query-gpu=index,pci.bus_id,serial,temperature.gpu,power.limit,enfor
 ARMS=("ep G1" "ep M" "ep G2" "tp TPF")
 [ "${ORDER:-fwd}" = rev ] && ARMS=("tp TPF" "ep G2" "ep M" "ep G1")
 [ -n "${ONLY:-}" ] && ARMS=("$ONLY")
+if [ -n "${ARMLIST:-}" ]; then IFS=";" read -ra ARMS <<< "$ARMLIST"; fi
 P=29800
 for cfg in "${ARMS[@]}"; do
   set -- $cfg
@@ -23,5 +24,5 @@ if [ "${DEMO:-1}" = 1 ]; then
     --layers 61 --datas real,zero --regimes stream --stream-s 12 --repeats 1 --input-layers 4 --weight-layers 16 --no-replay \
     --out $OUT/demo_noreplay_ep_G1 2>&1 | grep --line-buffered -E "^\[|Error|error|Traceback"
 fi
-cd /work/v4main/v4 && /work/sglvenv/bin/python analyze.py $OUT/ep_G1 $OUT/ep_M $OUT/ep_G2 $OUT/tp_TPF $OUT/demo_noreplay_ep_G1 > $OUT/tables.md 2>&1
+cd /work/v4main/v4 && /work/sglvenv/bin/python analyze.py $(ls -d $OUT/*/) > $OUT/tables.md 2>&1
 echo "== done $(date +%T)"
