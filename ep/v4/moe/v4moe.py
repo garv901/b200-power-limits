@@ -220,13 +220,13 @@ class MoE:
         self.e0 = ep_rank * self.El if path != 'TPF' else 0
         self.Ii = rb['w2'].shape[2] * 2
         import deep_gemm
-        if path == 'G1':
+        if path in ('G1', 'G1tbo'):
             self.l1 = (rb['w13'], dg_sf(rb['s13'], 2 * I, H, self.El))
             self.l2 = (rb['w2'], dg_sf(rb['s2'], H, I, self.El))
             self.shared = Shared(sw)
         elif path == 'M':
             self.l1, self.l2, self.sh = mega_weights(rb, sw)
-        elif path in ('G2', 'TPF'):
+        elif path in ('G2', 'G2tbo', 'TPF'):
             self.fi = fi_weights(rb, self.Ii)
             self.alpha = torch.ones(self.El, device='cuda')
             self.beta = torch.zeros(self.El, device='cuda')
@@ -274,20 +274,55 @@ class MoE:
         mark(2)
         return y
 
-    def _G1(self, x, ids, w):
+    def _g1_quant(self, x, ids, w):
         import deep_gemm
         T = x.shape[0]
-        ep = MoE.ep_buffer(self.group, self.T_max)
-        align = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
-        deep_gemm.set_mk_alignment_for_contiguous_layout(align)
+        self.align = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
+        deep_gemm.set_mk_alignment_for_contiguous_layout(self.align)
         xq = torch.empty(T, H, dtype=torch.float8_e4m3fn, device='cuda')
         xs = torch.empty(T, H // 128, dtype=torch.int32, device='cuda')
         di = torch.empty(T, K, dtype=torch.int64, device='cuda'); dw = torch.empty(T, K, dtype=torch.float32, device='cuda')
         deep_gemm.mega_moe_pre_dispatch(x, ids.to(torch.int32), w.float(), xq, xs, di, dw, num_tokens=T, group_size=32,
                                         mma_type='fp8xfp4')
-        recv_x, _, recv_w, handle, _ = ep.dispatch((xq, xs), topk_idx=ids.to(torch.int64), topk_weights=w.float(),
-                                                   num_experts=E, expert_alignment=align, do_cpu_sync=False,
-                                                   do_handle_copy=False, do_expand=True, use_tma_aligned_col_major_sf=True)
+        return xq, xs, ids.to(torch.int64), w.float()
+
+    def _g1_dispatch(self, xq, xs, ids, w, **kw):
+        ep = MoE.ep_buffer(self.group, self.T_max)
+        return ep.dispatch((xq, xs), topk_idx=ids, topk_weights=w, num_experts=E, expert_alignment=self.align,
+                           do_cpu_sync=False, do_handle_copy=False, do_expand=True, use_tma_aligned_col_major_sf=True, **kw)
+
+    def _G1tbo(self, x, ids, w):
+        """SGLang-style two-batch overlap inside the MoE (megamoe/bench.py PathG1tbo + shared expert): the tokens are split
+        in two halves; dispatch / combine of one half run async on DeepEP's comm stream while the other half's expert GEMMs
+        (on 148 - comm SMs) and the shared expert run on the compute stream."""
+        import deep_gemm
+        T = x.shape[0]; h = T // 2
+        ep = MoE.ep_buffer(self.group, self.T_max)
+        if not hasattr(self, 'comm_sms'):
+            try:
+                self.comm_sms = int(ep.get_theoretical_num_sms(E, K))
+            except Exception:
+                self.comm_sms = 24
+        xq, xs, ids, w = self._g1_quant(x, ids, w)
+        A, B = slice(0, h), slice(h, T)
+        ra, _, wa, ha, _ = self._g1_dispatch(xq[A], xs[A], ids[A], w[A])
+        rb, _, wb, hb, evb = self._g1_dispatch(xq[B], xs[B], ids[B], w[B], async_with_compute_stream=True,
+                                               allocate_on_comm_stream=True)
+        old = deep_gemm.get_num_sms(); g = old - self.comm_sms; deep_gemm.set_num_sms(g - g % 2)
+        try:
+            ya = self._g1_expert(ra, wa, ha)
+            sh = self.shared(x)
+            evb.current_stream_wait()
+            oa, _, eva = ep.combine(ya, handle=ha, async_with_compute_stream=True, allocate_on_comm_stream=True)
+            yb = self._g1_expert(rb, wb, hb)
+        finally:
+            deep_gemm.set_num_sms(old)
+        eva.current_stream_wait()
+        ob = ep.combine(yb, handle=hb)[0]
+        return torch.cat([oa, ob]) + sh
+
+    def _g1_expert(self, recv_x, recv_w, handle):
+        import deep_gemm
         n = recv_x[0].size(0)
         l1_y = torch.empty(n, 2 * I, dtype=torch.bfloat16, device='cuda')
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(recv_x, self.l1, l1_y, handle.psum_num_recv_tokens_per_expert,
@@ -298,7 +333,12 @@ class MoE:
         l2_y = torch.empty(n, H, dtype=torch.bfloat16, device='cuda')
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(a, self.l2, l2_y, handle.psum_num_recv_tokens_per_expert,
                                                        use_psum_layout=True, recipe=(1, 1, 32))
-        y = ep.combine(l2_y, handle=handle)[0]
+        return l2_y
+
+    def _G1(self, x, ids, w):
+        xq, xs, ids, w = self._g1_quant(x, ids, w)
+        recv_x, _, recv_w, handle, _ = self._g1_dispatch(xq, xs, ids, w)
+        y = MoE.ep_buffer(self.group, self.T_max).combine(self._g1_expert(recv_x, recv_w, handle), handle=handle)[0]
         return y + self.shared(x)
 
     def _M(self, x, ids, w):
@@ -340,21 +380,57 @@ class MoE:
         xq, xs = mxfp8_quantize(x, is_sf_swizzled_layout=False)
         return xq.view(torch.uint8), xs.view(T, H // 32), torch.cat([ids.to(torch.int32), w.float().view(torch.int32)], 1)
 
-    def _G2(self, x, ids, w):
-        T, N, g = x.shape[0], self.N, self.group
-        parts = self._quant_fi(x, ids, w)
+    def _g2_ag(self, parts):
+        N, g = self.N, self.group
         outs = [torch.empty((N * p.shape[0],) + tuple(p.shape[1:]), dtype=p.dtype, device='cuda') for p in parts]
         with dist._coalescing_manager(group=g, device=torch.device('cuda')):
             for o, p in zip(outs, parts):
                 dist.all_gather_into_tensor(o, p, group=g)
-        xq, xs, rt = outs
+        return outs
+
+    def _g2_moe(self, xq, xs, rt):
         n = xq.shape[0]
         full = torch.empty(n, H, dtype=torch.bfloat16, device='cuda')
         self._fi(xq.view(torch.float8_e4m3fn), xs.reshape(-1).view(torch.float8_e4m3fn).reshape(n, -1),
                  rt[:, :K].contiguous(), rt[:, K:].contiguous().view(torch.float32), full, n)
-        y = torch.empty(T, H, dtype=torch.bfloat16, device='cuda')
-        dist.reduce_scatter_tensor(y, full, group=g)
-        return y + self.shared(x)
+        return full
+
+    def _g2_rs(self, full, Tl):
+        y = torch.empty(Tl, H, dtype=torch.bfloat16, device='cuda')
+        dist.reduce_scatter_tensor(y, full, group=self.group)
+        return y
+
+    def _G2(self, x, ids, w):
+        T = x.shape[0]
+        full = self._g2_moe(*self._g2_ag(list(self._quant_fi(x, ids, w))))
+        return self._g2_rs(full, T) + self.shared(x)
+
+    def _G2tbo(self, x, ids, w):
+        """vLLM DBO style (megamoe/bench.py PathG2tbo + shared expert): two micro-batches; the all-gather of b and the
+        reduce-scatter of a run on a side stream while the other half's fused MoE runs."""
+        T = x.shape[0]; h = T // 2
+        if not hasattr(self, 'side'):
+            self.side = torch.cuda.Stream()
+        comm, main = self.side, torch.cuda.current_stream()
+        xq, xs, rt = self._quant_fi(x, ids, w)
+        pa = [t[:h].contiguous() for t in (xq, xs, rt)]
+        pb = [t[h:].contiguous() for t in (xq, xs, rt)]
+        ga = self._g2_ag(pa)
+        comm.wait_stream(main)
+        with torch.cuda.stream(comm):
+            gb = self._g2_ag(pb)
+        sh = self.shared(x)
+        fa = self._g2_moe(*ga)
+        comm.wait_stream(main)
+        with torch.cuda.stream(comm):
+            ya = self._g2_rs(fa, h)
+        main.wait_stream(comm)
+        fb = self._g2_moe(*gb)
+        yb = self._g2_rs(fb, T - h)
+        main.wait_stream(comm)
+        for t in ga + gb + [fa, ya] + pb:
+            t.record_stream(comm)
+        return torch.cat([ya, yb]) + sh
 
     def _TPF(self, x, ids, w):
         T = x.shape[0]
