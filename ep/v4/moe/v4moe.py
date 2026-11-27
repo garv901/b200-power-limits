@@ -262,10 +262,13 @@ class MoE:
         if cls._mega is not None:
             cls._mega.destroy(); cls._mega = None
 
-    def forward(self, x, token_ids, ids, w, mark=None):
+    def forward(self, x, token_ids, ids, w, mark=None, router_x=None):
+        """router_x: input for the router only (the zero-data runs pass the real activations here: the router's top-k
+        is a radix select whose run time depends on the values, 3.5-4x faster on all-equal zero scores, and its output is
+        replaced by the replay anyway)."""
         mark = mark or (lambda k: None)
         mark(0)
-        ids, w = self.router(x, token_ids, ids, w)
+        ids, w = self.router(x if router_x is None else router_x, token_ids, ids, w)
         mark(1)
         y = getattr(self, '_' + self.path)(x, ids, w)
         mark(2)

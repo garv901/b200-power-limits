@@ -193,7 +193,9 @@ def main():
             def mmark(j):
                 if j:
                     ev[cnt[0]].record(); mk(cnt[0]); cnt[0] += 1
-            ym = mo.forward(xm, token_ids[cs], None if a.no_replay else ids[l][cs], None if a.no_replay else ws[l][cs], mark=mmark)                  # edges 6, 7
+            rx = xin[src[l]][1][cs] if (d == 'zero' and not a.no_replay) else None
+            ym = mo.forward(xm, token_ids[cs], None if a.no_replay else ids[l][cs], None if a.no_replay else ws[l][cs], mark=mmark,
+                            router_x=rx)                  # edges 6, 7
             if tp:
                 dist.all_reduce(ym, group=g)
             ev[8].record(); mk(8)                                                    # edge 8: after m_ar
