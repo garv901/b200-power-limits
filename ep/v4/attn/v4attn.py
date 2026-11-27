@@ -8,6 +8,9 @@ and sparse-prefill code is SGLang's, not a re-implementation. See README.md for 
     att = V4Attention(layer_id, weights, tp_rank=0, tp_size=1, data='real'|'urand'|'zero')
     out = att.forward(x, seq_lens, idx_topk=None, mark=None)    # (T, 7168) bf16; partial sum if tp_size > 1
     att.last_idx_topk                                             # (T, 1024) int32 indexer choice
+    # chunked prefill / TBO split of one prompt (prefix + extend; see README "Chunked prefill"):
+    oa = att.forward(x[:s], [L], idx_topk=rp[:s], chunk=(0, s))   # then, same layer, next:
+    ob = att.forward(x[s:], [L], idx_topk=rp[s:], chunk=(s, L))   # tbo=True (default): TBO-child metadata
 """
 from __future__ import annotations
 

@@ -1,0 +1,233 @@
+{
+ "layer": 11,
+ "ratio": 128,
+ "T": 16384,
+ "split": 8192,
+ "gpu": "NVIDIA B200",
+ "oneshot_nan": false,
+ "tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025079131126404
+ },
+ "chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025079131126404
+ },
+ "oneshot_rel_err_vs_reference_live": 0.03701937571167946,
+ "oneshot_B_rows_rel_err_vs_reference_live": 0.037025079131126404,
+ "oneshot_live_rerun_rel_err": 0.0,
+ "oneshot_live_rerun_B_rows_rel_err": 0.0,
+ "split8190_oneshot_nan": false,
+ "split8190_tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025053054094315
+ },
+ "split8190_chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025053054094315
+ },
+ "split8100_oneshot_nan": false,
+ "split8100_tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037029266357421875
+ },
+ "split8100_chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037029266357421875
+ },
+ "negative_control_wrong_prefix": {
+  "rel_err_B_wrong_prefix": 0.07579939812421799,
+  "regions": {
+   "B_rows_0_128": 0.5171897411346436,
+   "B_rows_0_512": 0.26064273715019226,
+   "B_rows_512_end": 0.028397750109434128
+  }
+ },
+ "oneshot_rerun_bitwise_equal": true,
+ "zero_live_tbo_nan": false,
+ "zero_replay_tbo_nan": false,
+ "zero_live_chunked_nan": false,
+ "zero_replay_chunked_nan": false,
+ "timing": {
+  "real": {
+   "oneshot": {
+    "1_qkv_proj": 2.255811639807441,
+    "2_compress_index": 0.22152145517369112,
+    "3_attn": 1.368009090423584,
+    "4_o_proj": 3.9411252095843805,
+    "total": 7.786467394989097,
+    "iters": 264
+   },
+   "tbo": {
+    "A": {
+     "1_qkv_proj": 1.1450503575847524,
+     "2_compress_index": 0.117652109099759,
+     "3_attn": 0.656647970393243,
+     "4_o_proj": 1.9878094703301616,
+     "total": 3.907159907407916
+    },
+    "B": {
+     "1_qkv_proj": 1.145241871647451,
+     "2_compress_index": 0.11691463787208571,
+     "3_attn": 0.7153488440988621,
+     "4_o_proj": 1.9824343289452038,
+     "total": 3.959939682563603
+    },
+    "A+B": {
+     "1_qkv_proj": 2.2902922292322034,
+     "2_compress_index": 0.2345667469718447,
+     "3_attn": 1.371996814492105,
+     "4_o_proj": 3.9702437992753654,
+     "total": 7.867099589971518
+    },
+    "iters": 261,
+    "A+B_over_oneshot": 1.010355427036696
+   },
+   "chunked": {
+    "A": {
+     "1_qkv_proj": 1.1499843656788384,
+     "2_compress_index": 0.1170092891059616,
+     "3_attn": 0.6568931813897758,
+     "4_o_proj": 1.9945124319230003,
+     "total": 3.918399268097576
+    },
+    "B": {
+     "1_qkv_proj": 1.149833931320015,
+     "2_compress_index": 0.11712600927357472,
+     "3_attn": 0.715477581453506,
+     "4_o_proj": 1.9902147511412813,
+     "total": 3.9726522731883773
+    },
+    "A+B": {
+     "1_qkv_proj": 2.299818296998853,
+     "2_compress_index": 0.23413529837953634,
+     "3_attn": 1.372370762843282,
+     "4_o_proj": 3.9847271830642814,
+     "total": 7.891051541285954
+    },
+    "iters": 261,
+    "A+B_over_oneshot": 1.0134315269032221
+   }
+  },
+  "zero": {
+   "oneshot": {
+    "1_qkv_proj": 1.846139802891984,
+    "2_compress_index": 0.15842579903765622,
+    "3_attn": 1.0068761728428028,
+    "4_o_proj": 2.809552780923001,
+    "total": 5.820994555695444,
+    "iters": 351
+   },
+   "tbo": {
+    "A": {
+     "1_qkv_proj": 0.9460459342799927,
+     "2_compress_index": 0.0876755890084152,
+     "3_attn": 0.4905693828185632,
+     "4_o_proj": 1.4478068729299953,
+     "total": 2.9720977790369667
+    },
+    "B": {
+     "1_qkv_proj": 0.9452023934409066,
+     "2_compress_index": 0.08729693774254091,
+     "3_attn": 0.5330827430196522,
+     "4_o_proj": 1.4466910984509151,
+     "total": 3.012273172654015
+    },
+    "A+B": {
+     "1_qkv_proj": 1.8912483277208993,
+     "2_compress_index": 0.1749725267509561,
+     "3_attn": 1.0236521258382154,
+     "4_o_proj": 2.8944979713809103,
+     "total": 5.984370951690982
+    },
+    "iters": 341,
+    "A+B_over_oneshot": 1.0280667494931233
+   },
+   "chunked": {
+    "A": {
+     "1_qkv_proj": 0.9469296434058472,
+     "2_compress_index": 0.08767108448789267,
+     "3_attn": 0.49037400412419674,
+     "4_o_proj": 1.4475721757083344,
+     "total": 2.972546907726271
+    },
+    "B": {
+     "1_qkv_proj": 0.9458370439467891,
+     "2_compress_index": 0.08750573547879273,
+     "3_attn": 0.5329802688265826,
+     "4_o_proj": 1.4466026049555223,
+     "total": 3.0129256532076867
+    },
+    "A+B": {
+     "1_qkv_proj": 1.8927666873526363,
+     "2_compress_index": 0.17517681996668538,
+     "3_attn": 1.0233542729507792,
+     "4_o_proj": 2.8941747806638567,
+     "total": 5.985472560933958
+    },
+    "iters": 341,
+    "A+B_over_oneshot": 1.0282559970920404
+   }
+  }
+ }
+}

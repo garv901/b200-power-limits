@@ -1,0 +1,2 @@
+index, name, power.limit [W], clocks.max.sm [MHz], driver_version
+0, NVIDIA B200, 1000.00 W, 1965 MHz, 620.70.06

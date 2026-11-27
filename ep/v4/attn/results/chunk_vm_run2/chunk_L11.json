@@ -1,0 +1,247 @@
+{
+ "layer": 11,
+ "ratio": 128,
+ "T": 16384,
+ "split": 8192,
+ "gpu": "NVIDIA B200",
+ "oneshot_nan": false,
+ "tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025079131126404
+ },
+ "chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025079131126404
+ },
+ "oneshot_rel_err_vs_reference_live": 0.03701937571167946,
+ "oneshot_B_rows_rel_err_vs_reference_live": 0.037025079131126404,
+ "oneshot_live_rerun_rel_err": 0.0,
+ "oneshot_live_rerun_B_rows_rel_err": 0.0,
+ "split8190_oneshot_nan": false,
+ "split8190_tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025053054094315
+ },
+ "split8190_chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037025053054094315
+ },
+ "split8100_oneshot_nan": false,
+ "split8100_tbo": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037029266357421875
+ },
+ "split8100_chunked": {
+  "rel_err_live": 0.0,
+  "rel_err_A_live": 0.0,
+  "rel_err_B_live": 0.0,
+  "nan": false,
+  "bitwise_equal_A": true,
+  "regions_live": {
+   "B_rows_0_128": 0.0,
+   "B_rows_0_512": 0.0,
+   "B_rows_512_end": 0.0
+  },
+  "rel_err_vs_reference_live": 0.03701937571167946,
+  "rel_err_B_vs_reference_live": 0.037029266357421875
+ },
+ "negative_control_wrong_prefix": {
+  "rel_err_B_wrong_prefix": 0.07579939812421799,
+  "regions": {
+   "B_rows_0_128": 0.5171897411346436,
+   "B_rows_0_512": 0.26064273715019226,
+   "B_rows_512_end": 0.028397750109434128
+  }
+ },
+ "stale_pool_control": {
+  "8192": {
+   "bitwise_equal": true,
+   "rel_err": 0.0
+  },
+  "8190": {
+   "bitwise_equal": true,
+   "rel_err": 0.0
+  },
+  "8100": {
+   "bitwise_equal": true,
+   "rel_err": 0.0
+  }
+ },
+ "oneshot_rerun_bitwise_equal": true,
+ "zero_live_tbo_nan": false,
+ "zero_replay_tbo_nan": false,
+ "zero_live_chunked_nan": false,
+ "zero_replay_chunked_nan": false,
+ "timing": {
+  "real": {
+   "oneshot": {
+    "1_qkv_proj": 2.2569569755684245,
+    "2_compress_index": 0.2233616980639371,
+    "3_attn": 1.3775303052230314,
+    "4_o_proj": 3.951639276562315,
+    "total": 7.809488255417708,
+    "iters": 264
+   },
+   "tbo": {
+    "A": {
+     "1_qkv_proj": 1.141005728893353,
+     "2_compress_index": 0.11702375650634254,
+     "3_attn": 0.6588449320573916,
+     "4_o_proj": 1.9877625137453334,
+     "total": 3.904636931202421
+    },
+    "B": {
+     "1_qkv_proj": 1.1420088901373617,
+     "2_compress_index": 0.11742774131654322,
+     "3_attn": 0.7208475712615411,
+     "4_o_proj": 1.9838206251919042,
+     "total": 3.9641048279073505
+    },
+    "A+B": {
+     "1_qkv_proj": 2.283014619030715,
+     "2_compress_index": 0.23445149782288577,
+     "3_attn": 1.3796925033189327,
+     "4_o_proj": 3.9715831389372376,
+     "total": 7.8687417591097715
+    },
+    "iters": 261,
+    "A+B_over_oneshot": 1.0075873734301293
+   },
+   "chunked": {
+    "A": {
+     "1_qkv_proj": 1.1454750780875866,
+     "2_compress_index": 0.11721427824634773,
+     "3_attn": 0.6597860927765186,
+     "4_o_proj": 1.9970188351777884,
+     "total": 3.919494284288241
+    },
+    "B": {
+     "1_qkv_proj": 1.1462615347825564,
+     "2_compress_index": 0.11792443208396435,
+     "3_attn": 0.7200720000725526,
+     "4_o_proj": 1.9920171104944668,
+     "total": 3.9762750774335403
+    },
+    "A+B": {
+     "1_qkv_proj": 2.2917366128701433,
+     "2_compress_index": 0.23513871033031208,
+     "3_attn": 1.3798580928490711,
+     "4_o_proj": 3.9890359456722555,
+     "total": 7.895769361721781
+    },
+    "iters": 260,
+    "A+B_over_oneshot": 1.0110482407402581
+   }
+  },
+  "zero": {
+   "oneshot": {
+    "1_qkv_proj": 1.8316452716561882,
+    "2_compress_index": 0.15875508898699825,
+    "3_attn": 1.007599639621648,
+    "4_o_proj": 2.8007877204905856,
+    "total": 5.79878772075542,
+    "iters": 352
+   },
+   "tbo": {
+    "A": {
+     "1_qkv_proj": 0.9377660652291323,
+     "2_compress_index": 0.0875145882454975,
+     "3_attn": 0.4905311705072142,
+     "4_o_proj": 1.4422649086043022,
+     "total": 2.958076732586146
+    },
+    "B": {
+     "1_qkv_proj": 0.9365504389254067,
+     "2_compress_index": 0.08727752725775666,
+     "3_attn": 0.5329305176832237,
+     "4_o_proj": 1.4411859571412422,
+     "total": 2.9979444410076295
+    },
+    "A+B": {
+     "1_qkv_proj": 1.8743165041545389,
+     "2_compress_index": 0.17479211550325416,
+     "3_attn": 1.023461688190438,
+     "4_o_proj": 2.8834508657455444,
+     "total": 5.956021173593776
+    },
+    "iters": 343,
+    "A+B_over_oneshot": 1.027114883387708
+   },
+   "chunked": {
+    "A": {
+     "1_qkv_proj": 0.9372857854248136,
+     "2_compress_index": 0.08763129976591633,
+     "3_attn": 0.4903158467295566,
+     "4_o_proj": 1.442100993398327,
+     "total": 2.9573339253186135
+    },
+    "B": {
+     "1_qkv_proj": 0.9365288868937478,
+     "2_compress_index": 0.08726017437766662,
+     "3_attn": 0.5327100618240089,
+     "4_o_proj": 1.4412324195700554,
+     "total": 2.9977315426654787
+    },
+    "A+B": {
+     "1_qkv_proj": 1.8738146723185614,
+     "2_compress_index": 0.17489147414358294,
+     "3_attn": 1.0230259085535656,
+     "4_o_proj": 2.8833334129683825,
+     "total": 5.955065467984092
+    },
+    "iters": 343,
+    "A+B_over_oneshot": 1.0269500721106435
+   }
+  }
+ }
+}
