@@ -69,8 +69,13 @@ def main():
     assert P == N, (P, N)
     tp = a.mode == 'tp'
     tok = slice(0, S * P) if tp else slice(rank * S, (rank + 1) * S)
-    seq_lens = [S] * (P if tp else 1)
+    # One forward = one 16384-token chunk (SGLang's B200 chunked_prefill_size): EP/DP ranks each run their own prompt;
+    # TP ranks all run the same chunk, so TP covers the 8 prompts as 8 chunks of 61 layers each (same total work).
+    seq_lens = [S]
     T = S * (P if tp else 1)
+    NC = P if tp else 1
+    items = [(c, l) for c in range(NC) for l in range(a.layers)]
+    NI = len(items)
     datas = a.datas.split(',')
     Ls = list(range(a.layers))
     ratios = A.COMPRESS_RATIOS
@@ -136,7 +141,7 @@ def main():
         for d in (['real'] if need_real else []) + need_syn:
             att[d][l] = A.V4Attention(l, W, tp_rank=tp_rank, tp_size=tp_size, data=d, seed=a.seed)
             att[d][l].keep_live_choice = False
-            moe[d][l] = V.MoE(a.moe, l, V.variant(rb, d, seed=l), V.variant(sw, d, seed=l), gate, g, rank, N, T, tp=tp_size)
+            moe[d][l] = V.MoE(a.moe, l, V.variant(rb, d, seed=l), V.variant(sw, d, seed=l), gate, g, rank, N, S, tp=tp_size)
         del W, rb, sw
         torch.cuda.empty_cache()
         if l % 10 == 0:
@@ -151,19 +156,21 @@ def main():
     probe = None
     if a.probe or a.probe_runs:
         from probe import Probe
-        probe = Probe(max_marks=64 * a.layers * NE)
+        probe = Probe(max_marks=64 * NI * NE)
 
     # MoE.forward marks: mark(0) at start (we map to edge 5), mark(1) router end (6), mark(2) experts end (7)
     cur = {'probe': False}
 
     def run_pass(d, events, p):
-        for l in Ls:
-            ev = events[l]
-            base = (p * a.layers + l) * NE
+        for i, (c, l) in enumerate(items):
+            cs = slice(c * S, (c + 1) * S)
+            ev = events[i]
+            base = (p * NI + i) * NE
             mk = (lambda j, b=base: probe.mark(b + j)) if cur['probe'] else (lambda j: None)
             at, mo = pick(d, l)
             xa, xm = inputs(d, l)
-            rp = idx[l].to(torch.int32) if (l in idx and not a.no_replay) else None
+            xa, xm = xa[cs], xm[cs]
+            rp = idx[l][cs].to(torch.int32) if (l in idx and not a.no_replay) else None
             ev[0].record(); mk(0)
             cnt = [1]
 
@@ -179,14 +186,14 @@ def main():
             def mmark(j):
                 if j:
                     ev[cnt[0]].record(); mk(cnt[0]); cnt[0] += 1
-            ym = mo.forward(xm, token_ids, None if a.no_replay else ids[l], None if a.no_replay else ws[l], mark=mmark)                  # edges 6, 7
+            ym = mo.forward(xm, token_ids[cs], None if a.no_replay else ids[l][cs], None if a.no_replay else ws[l][cs], mark=mmark)                  # edges 6, 7
             if tp:
                 dist.all_reduce(ym, group=g)
             ev[8].record(); mk(8)                                                    # edge 8: after m_ar
 
     # warm-up: every data mode, every distinct module once (JIT, autotune)
     for d in datas:
-        ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in Ls]
+        ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in range(NI)]
         run_pass(d, ev, 0)
     torch.cuda.synchronize(); dist.barrier()
     log(f'warm-up done {time.time() - t0:.0f} s')
@@ -212,7 +219,7 @@ def main():
             while True:
                 if regime == 'rested' and p:
                     torch.cuda.current_stream().synchronize(); dist.barrier(); time.sleep(a.rest_s)
-                ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in Ls]
+                ev = [[torch.cuda.Event(enable_timing=True) for _ in range(NE)] for _ in range(NI)]
                 starts.append(time.time())
                 run_pass(d, ev, p)
                 events.append(ev); p += 1
@@ -226,17 +233,17 @@ def main():
                     break
             torch.cuda.current_stream().synchronize()
             ends = time.time()
-            mhz = np.full((len(events), a.layers, NE - 1), np.nan, dtype=np.float32)
+            mhz = np.full((len(events), NI, NE - 1), np.nan, dtype=np.float32)
             if use_probe:
                 from probe import Probe
-                trace, marks, _ = probe.stop(len(events) * a.layers * NE)
+                trace, marks, _ = probe.stop(len(events) * NI * NE)
                 for pp in range(len(events)):
-                    for l in range(a.layers):
-                        b = (pp * a.layers + l) * NE
+                    for l in range(NI):
+                        b = (pp * NI + l) * NE
                         if b + NE - 1 < len(marks):
                             for s in range(NE - 1):
                                 mhz[pp, l, s] = Probe.window_mhz(trace, marks[b + s], marks[b + s + 1])
-        st = np.array([[[ev[l][s].elapsed_time(ev[l][s + 1]) for s in range(NE - 1)] for l in range(a.layers)] for ev in events],
+        st = np.array([[[ev[l][s].elapsed_time(ev[l][s + 1]) for s in range(NE - 1)] for l in range(NI)] for ev in events],
                       dtype=np.float32)
         pass_ms = np.array([ev[0][0].elapsed_time(ev[-1][NE - 1]) for ev in events], dtype=np.float32)
         name = f'c{ci:03d}_{regime}_{d}_r{rep}' + ('_probe' if use_probe else '')

@@ -6,6 +6,7 @@ OUT=/work/v4main/data/${RUN:-v4a}; mkdir -p $OUT
 nvidia-smi --query-gpu=index,pci.bus_id,serial,temperature.gpu,power.limit,enforced.power.limit --format=csv,noheader | tee $OUT/gpus.csv
 ARMS=("ep G1" "ep M" "ep G2" "tp TPF")
 [ "${ORDER:-fwd}" = rev ] && ARMS=("tp TPF" "ep G2" "ep M" "ep G1")
+[ -n "${ONLY:-}" ] && ARMS=("$ONLY")
 P=29800
 for cfg in "${ARMS[@]}"; do
   set -- $cfg
