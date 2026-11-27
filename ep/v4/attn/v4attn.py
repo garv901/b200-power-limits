@@ -381,11 +381,15 @@ class V4Attention:
             groups.append(cur)
         return groups
 
+    # KV pool + backend + metadata shared by all instances with the same compress ratio, kernel heads and prompts
+    # (layers run one after another, as in a model; one pool per layer would cost GBs per layer in the 61-layer harness)
+    _SHARED_META: Dict[tuple, list] = {}
+
     def _metas(self, seq_lens: List[int]):
-        key = tuple(seq_lens)
-        if key not in self._meta_cache:
-            self._meta_cache = {key: [self._make_meta(g) for g in self._groups(list(seq_lens))]}
-        return self._meta_cache[key]
+        key = (self.ratio, self.kernel_num_heads, tuple(seq_lens))
+        if key not in V4Attention._SHARED_META:
+            V4Attention._SHARED_META[key] = [self._make_meta(g) for g in self._groups(list(seq_lens))]
+        return V4Attention._SHARED_META[key]
 
     # ---------------------------------------------------------------- forward
     @torch.inference_mode()
