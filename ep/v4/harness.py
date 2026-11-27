@@ -38,7 +38,8 @@ def parse():
     p.add_argument('--rested-passes', type=int, default=2)
     p.add_argument('--repeats', type=int, default=2)
     p.add_argument('--input-layers', type=int, default=4, help='distinct captured hidden-state layers kept on GPU (cycled)')
-    p.add_argument('--probe', type=int, default=0)
+    p.add_argument('--probe', type=int, default=0, help='1: probe on in every run')
+    p.add_argument('--probe-runs', type=int, default=0, help='after the timed runs, this many extra runs per data mode with the probe on')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--out', required=True)
     return p.parse_args()
@@ -132,16 +133,18 @@ def main():
         f'(max {torch.cuda.max_memory_allocated() / 2**30:.1f})')
 
     probe = None
-    if a.probe:
+    if a.probe or a.probe_runs:
         from probe import Probe
         probe = Probe(max_marks=64 * a.layers * NE)
 
     # MoE.forward marks: mark(0) at start (we map to edge 5), mark(1) router end (6), mark(2) experts end (7)
+    cur = {'probe': False}
+
     def run_pass(d, events, p):
         for l in Ls:
             ev = events[l]
             base = (p * a.layers + l) * NE
-            mk = (lambda j, b=base: probe.mark(b + j)) if probe is not None else (lambda j: None)
+            mk = (lambda j, b=base: probe.mark(b + j)) if cur['probe'] else (lambda j: None)
             at, mo = pick(d, l)
             xa, xm = inputs(d, l)
             rp = idx[l].to(torch.int32) if l in idx else None
@@ -176,15 +179,18 @@ def main():
     hz = {l: (h8(torch.bincount(ids[l].flatten(), minlength=V.E)), h8(idx[l]) if l in idx else '-') for l in (Ls[0], Ls[len(Ls) // 2], Ls[-1])}
     log(f'replay hashes (rank {rank}): {hz}')
 
-    configs = [(rg, d, r) for rg in a.regimes.split(',') for d in datas for r in range(a.repeats)]
+    configs = [(rg, d, r, bool(a.probe)) for rg in a.regimes.split(',') for d in datas for r in range(a.repeats)]
     random.Random(a.seed + 11).shuffle(configs)
+    configs += [('stream', d, 100 + r, True) for r in range(a.probe_runs) for d in datas]
+    log(f'mem after warm-up {torch.cuda.memory_allocated() / 2**30:.1f} GiB (max {torch.cuda.max_memory_allocated() / 2**30:.1f}); {len(configs)} runs')
     summ = open(os.path.join(a.out, 'runs.jsonl'), 'a') if rank == 0 else None
-    for ci, (regime, d, rep) in enumerate(configs):
+    for ci, (regime, d, rep, use_probe) in enumerate(configs):
         torch.cuda.synchronize(); dist.barrier()
         time.sleep(a.rest_s)
         events, starts = [], []
         with Sampler(0, max_s=a.stream_s + a.rest_s * (a.rested_passes + 1) + 120) as smp:
-            if probe is not None:
+            cur['probe'] = use_probe
+            if use_probe:
                 probe.start()
             p, t_end = 0, time.time() + a.stream_s
             while True:
@@ -205,7 +211,7 @@ def main():
             torch.cuda.current_stream().synchronize()
             ends = time.time()
             mhz = np.full((len(events), a.layers, NE - 1), np.nan, dtype=np.float32)
-            if probe is not None:
+            if use_probe:
                 from probe import Probe
                 trace, marks, _ = probe.stop(len(events) * a.layers * NE)
                 for pp in range(len(events)):
@@ -217,7 +223,7 @@ def main():
         st = np.array([[[ev[l][s].elapsed_time(ev[l][s + 1]) for s in range(NE - 1)] for l in range(a.layers)] for ev in events],
                       dtype=np.float32)
         pass_ms = np.array([ev[0][0].elapsed_time(ev[-1][NE - 1]) for ev in events], dtype=np.float32)
-        name = f'c{ci:03d}_{regime}_{d}_r{rep}'
+        name = f'c{ci:03d}_{regime}_{d}_r{rep}' + ('_probe' if use_probe else '')
         np.savez_compressed(os.path.join(a.out, f'{name}_rank{rank}.npz'), stage_ms=st, stages=np.array(STAGES), pass_ms=pass_ms,
                             pass_start=np.array(starts), t_end=ends, nvml=smp.result['samples'], viol_ns=np.array(smp.result['viol_ns']),
                             stage_mhz=mhz)
@@ -228,12 +234,12 @@ def main():
                 'viol_ms': (smp.result['viol_ns'][1] - smp.result['viol_ns'][0]) / 1e6,
                 'power_w_med': float(np.median(busy[:, 2]) / 1e3) if len(busy) else None,
                 'energy_j': float((busy[-1, 4] - busy[0, 4]) / 1e3) if len(busy) > 1 else None,
-                'mhz': {s: float(np.nanmedian(mhz[:, :, i])) for i, s in enumerate(STAGES)} if probe is not None else None}
+                'mhz': {s: float(np.nanmedian(mhz[:, :, i])) for i, s in enumerate(STAGES)} if use_probe else None}
         allm = [None] * N
         dist.all_gather_object(allm, mine)
         if rank == 0:
             row = {'run': name, 'mode': a.mode, 'moe': a.moe, 'regime': regime, 'data': d, 'rep': rep, 'passes': len(pass_ms),
-                   'tokens_per_rank': T, 'layers': a.layers, 'probe': a.probe, 'ranks': allm}
+                   'tokens_per_rank': T, 'layers': a.layers, 'probe': use_probe, 'ranks': allm}
             summ.write(json.dumps(row) + '\n'); summ.flush()
             s0 = allm[0]['stage_ms']
             log(f'{ci + 1}/{len(configs)} {name}: passes {len(pass_ms)} pass ms max {max(m["pass_ms_med"] for m in allm):.1f} '
