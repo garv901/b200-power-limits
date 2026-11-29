@@ -1,6 +1,6 @@
 # Plan: data movement across the domains of the B200: latency, bandwidth, energy, and the power cap (draft)
 
-Status: draft, not approved. No code and no GPU time yet. Mega MoE is out of scope (user, 2026-11-29).
+Status: run 2026-11-29 (jobs 26106-26108), results in `results/data_movement.md`. Mega MoE is out of scope (user, 2026-11-29). Open: DSMEM, multicast, PCIe, A3, D, F.
 
 ## 1. Questions
 
