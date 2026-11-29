@@ -672,6 +672,57 @@ def mv_smoke(seed):   # 1 round, all kinds once, topology row first
     return ['mode=topo name=mvs_topo'] + [f'{x} round=0' for x in it]
 
 
+# C: power against moved bytes below the cap (pJ/B = slope of P over GB/s), 5 rates, fill urand / zero. Topology row first.
+MV_PATHS = ['kind=ldg src=near', 'kind=ldg src=far', 'kind=ldg src=mix', 'kind=stg src=near', 'kind=stg src=far',
+            'kind=tld src=near', 'kind=tld src=far', 'kind=tld src=mix', 'kind=tst src=near', 'kind=tst src=far',
+            'kind=ldg ws=l2 l2mb=8 src=near', 'kind=ldg ws=l2 l2mb=8 src=far', 'kind=ldg ws=l2 l2mb=8 src=mix',
+            'kind=lds', 'kind=tcl', 'kind=tcp']
+def mvc(seed):
+    it = [f'name=mvc_idle kind=none msm=none T=2000 reset_s=1 fill={f}' for f in ('urand', 'zero')]
+    for pth in MV_PATHS:
+        for d in (10, 25, 50, 75, 100):
+            it.append(tuple(f'name=mvc {pth} duty={d} msm=all T=2000 reset_s=1 fill={f}' for f in ('urand', 'zero')))
+    return ['mode=topo name=mvc_topo'] + rounds(it, 2, seed)
+
+
+# E: MMA + movers under the cap. same = MMA and movers in every CTA; split = MMA on 112 SMs, movers on the other 36.
+# data=urand / zero pairs (cap part); fill=urand. The die arm: movers only on die X (MMA on all SMs), near vs far.
+MV_E = ['kind=ldg src=near', 'kind=ldg src=far', 'kind=ldg src=mix', 'kind=tld src=near', 'kind=tld src=far', 'kind=tld src=mix',
+        'kind=tst src=near', 'kind=ldg ws=l2 l2mb=8 src=near', 'kind=ldg ws=l2 l2mb=8 src=far', 'kind=lds', 'kind=tcl', 'kind=tcp']
+def mve(seed):
+    b = 'T=2000 reset_s=2'
+    it = [PAIR(f'name=mve_base kind=none hsm={h} msm=none {b}') for h in ('all', 'cnt.112')]
+    for pth in MV_E:
+        for d in (25, 100):
+            it.append(PAIR(f'name=mve_same {pth} duty={d} hsm=all msm=all {b}'))
+            it.append(PAIR(f'name=mve_split {pth} duty={d} hsm=cnt.112 msm=rest {b}'))
+    for s in ('near', 'far'):
+        it.append(PAIR(f'name=mve_die kind=tld src={s} hsm=all msm=X {b}'))
+    it.append(PAIR(f'name=mve_dom kind=tld src=near hsm=dom.0.1.2.3.4.5 msm=dom.6.7 {b}'))
+    it.append(PAIR(f'name=mve_dom kind=tld src=near hsm=dom.0.1.2.3.4.5 msm=none {b}'))
+    return rounds(it, 2, seed)
+
+
+# A/B: bandwidth against SM count and die (near / far), loaded latency.
+def mvb(seed):
+    b = 'T=1200 reset_s=1'
+    it = []
+    for k in ('ldg', 'tld'):
+        for s in ('near', 'far'):
+            for m in ('cntX.9', 'cntX.18', 'cntX.35', 'cntX.70', 'cntY.9', 'cntY.18', 'cntY.35', 'cntY.70', 'cntY.78', 'cnt.8', 'cnt.16', 'cnt.37', 'cnt.74', 'all'):
+                it.append(f'name=mvb kind={k} src={s} msm={m} {b}')
+    for lt in ('near', 'far'):
+        it.append(f'name=mvb_lat kind=none msm=none lat={lt} {b}')
+        for s in ('near', 'far', 'mix'):
+            for d in (25, 100): it.append(f'name=mvb_lat kind=ldg src={s} duty={d} msm=all lat={lt} {b}')
+        it.append(f'name=mvb_lat kind=ldg ws=l2 l2mb=8 src=near msm=all lat={lt} {b}')
+    return rounds(it, 2, seed)
+
+
+def bmvref(seed):   # build/burst on the same boards: MMA per SM-cycle against movers.cu (hsm=all msm=none)
+    return rounds([PAIR('name=bmvref n=148 pat=G50,H2000,G100 gap=quiet reset_s=2')], 3, seed)
+
+
 SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l3, 50),
         'rul': (rul, 70), 'wa': (wa, 80), 'wb': (wb, 90), 'e1s': (e1s, 100),
         'g0': (g0, 110), 'k': (k, 120), 't2': (t2, 140), 's3': (s3, 150), 'q4': (q4, 160), 'sm': (sm, 180), 'qs': (qs, 190),
@@ -688,11 +739,11 @@ SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l
         'bxmp_ridge_smoke': (bxmp_ridge_smoke, 775), 'bxmp_ridge': (bxmp_ridge, 780), 'below_ridgeref': (below_ridgeref, 790),
         'bxmp_rrza': (bxmp_rrza, 800), 'below_rrza': (below_rrza, 800), 'bxmp_rrzb': (bxmp_rrzb, 800), 'below_rrzb': (below_rrzb, 800),
         'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880),
-        'mv_smoke': (mv_smoke, 900)}
+        'mv_smoke': (mv_smoke, 900), 'mvc': (mvc, 910), 'mve': (mve, 920), 'mvb': (mvb, 930), 'bmvref': (bmvref, 940)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)
     for name, (fn, s0) in SETS.items():
-        for r in range(8 if name.startswith(('dom', 'cd', 'qo', 'qk', 'qcs', 'qn', 'rep')) else 4):
+        for r in range(8 if name.startswith(('dom', 'cd', 'qo', 'qk', 'qcs', 'qn', 'rep', 'mv', 'bmv')) else 4):
             open(f'{D}/{name}_r{r}.txt', 'w').write('\n'.join(fn(s0 + r)) + '\n')
         print(f'{name:11s} {sum(1 for _ in open(f"{D}/{name}_r0.txt")):4d} launches per GPU')

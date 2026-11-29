@@ -353,10 +353,16 @@ static Topo classify(Dev& D, uint8_t* buf, unsigned mask) {
   const auto lA = run_lat(buf, sA, all, mask, &mA);
   const auto lB = run_lat(buf, sB, all, mask, &mB);   // pass A swept 4 GB, so the head of the buffer is out of L2 again
   double thr, lo, hi; two_means(lA, thr, lo, hi); T.cA_near = lo; T.cA_far = hi; T.mhzA = mA;
+  // a chunk is kept only when both passes put it in opposite tiers (near for one die's SMs, far for the other); else chunk_die = 2 (not used)
+  double thrB, loB, hiB; two_means(lB, thrB, loB, hiB);
   T.chunk_die.resize(NCH); size_t agree = 0, nb = 0;
-  for (uint32_t i = 0; i < NCH; i++) { T.chunk_die[i] = lA[i] < thr ? 0 : 1; if (lA[i] && lB[i]) { nb++; agree += ((lB[i] < lA[i]) == (T.chunk_die[i] == 1)); } }
+  for (uint32_t i = 0; i < NCH; i++) {
+    const bool nA = lA[i] && lA[i] < thr, fA = lA[i] >= thr, nB = lB[i] && lB[i] < thrB, fB = lB[i] >= thrB;
+    T.chunk_die[i] = (nA && fB) ? 0 : (fA && nB) ? 1 : 2;
+    if (lA[i] && lB[i]) { nb++; agree += T.chunk_die[i] != 2; }
+  }
   T.agreeB = nb ? (double)agree / nb : -1;
-  for (uint32_t i = 0; i < NCH; i++) (T.chunk_die[i] ? T.Y : T.X).push_back(i);
+  for (uint32_t i = 0; i < NCH; i++) if (T.chunk_die[i] < 2) (T.chunk_die[i] ? T.Y : T.X).push_back(i);
   // every SM: 192 chunks of its own (disjoint between SMs), from the first 3/4 of the buffer (out of L2 after pass B)
   std::vector<int> sms(D.nsm); std::vector<uint32_t> samp; const uint32_t per = 192;
   { std::vector<int> ids; for (int s = 0; s < 256; s++) if (D.dom_of[s] >= 0) ids.push_back(s); sms = ids; }
@@ -365,15 +371,15 @@ static Topo classify(Dev& D, uint8_t* buf, unsigned mask) {
   T.sm_die.assign(256, -1); T.sm_near_cyc.assign(256, -1); T.sm_far_cyc.assign(256, -1);
   for (size_t k = 0; k < sms.size(); k++) {
     std::vector<double> cx, cy;
-    for (uint32_t i = 0; i < per; i++) { const size_t q = k * per + i; if (!lS[q]) continue; (T.chunk_die[samp[q]] ? cy : cx).push_back(lS[q]); }
+    for (uint32_t i = 0; i < per; i++) { const size_t q = k * per + i; if (!lS[q] || T.chunk_die[samp[q]] == 2) continue; (T.chunk_die[samp[q]] ? cy : cx).push_back(lS[q]); }
     const double mx = medv(cx), my = medv(cy); const int s = sms[k];
     T.sm_die[s] = mx < my ? 0 : 1; T.sm_near_cyc[s] = std::min(mx, my); T.sm_far_cyc[s] = std::max(mx, my);
   }
   T.dom_die.assign(D.doms.size(), -1);
   for (size_t d = 0; d < D.doms.size(); d++) { int c0 = 0, c1 = 0; for (int s : D.doms[d]) (T.sm_die[s] == 0 ? c0 : c1)++; T.dom_die[d] = c0 >= c1 ? 0 : 1; }
   char b[512];
-  snprintf(b, sizeof b, "\"cls_nX\":%zu,\"cls_nY\":%zu,\"cls_near_cyc\":%.1f,\"cls_far_cyc\":%.1f,\"cls_mhzA\":%.1f,\"cls_mhzB\":%.1f,\"cls_mhzS\":%.1f,\"cls_agreeB\":%.5f,\"cls_probeA\":%d,\"cls_probeB\":%d",
-           T.X.size(), T.Y.size(), lo, hi, mA, mB, mS, T.agreeB, T.nprobeA, T.nprobeB);
+  snprintf(b, sizeof b, "\"cls_nX\":%zu,\"cls_nY\":%zu,\"cls_near_cyc\":%.1f,\"cls_far_cyc\":%.1f,\"cls_nearB_cyc\":%.1f,\"cls_farB_cyc\":%.1f,\"cls_mhzA\":%.1f,\"cls_mhzB\":%.1f,\"cls_mhzS\":%.1f,\"cls_agreeB\":%.5f,\"cls_probeA\":%d,\"cls_probeB\":%d",
+           T.X.size(), T.Y.size(), lo, hi, loB, hiB, mA, mB, mS, T.agreeB, T.nprobeA, T.nprobeB);
   T.json = b;
   std::vector<int> sd; std::vector<double> sn, sf; for (int s = 0; s < 256; s++) if (T.sm_die[s] >= 0) { sd.push_back(T.sm_die[s]); sn.push_back(T.sm_near_cyc[s]); sf.push_back(T.sm_far_cyc[s]); }
   T.json += ",\"sm_ids\":" + jarr(sms, "%d") + ",\"sm_die\":" + jarr(sd, "%d") + ",\"sm_near_cyc\":" + jarr(sn, "%.0f") + ",\"sm_far_cyc\":" + jarr(sf, "%.0f") + ",\"dom_die\":" + jarr(T.dom_die, "%d");
