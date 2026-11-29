@@ -17,6 +17,7 @@ for s in "$@"; do
   echo "set $s start $(date +%T)"
   case "$s" in                                                # the binary for each set (kernel/README.md)
     dom*) BIN=clock_domains;;                                 # clock-domain map
+    mv*) BIN=movers;;                                         # data movement (plans/data_movement_energy.md)
     q*) BIN=schedule;;                                        # schedule kernel
     ridge_*|below_*) BIN=ridge/ridge;;                        # ridge-point kernel (below_*: results/ridge_below.md)
     belowb*|bx*_ref*) BIN=ridge/producer_variants;;           # phase B of results/ridge_below.md; bx*_ref*: A/B reference rows

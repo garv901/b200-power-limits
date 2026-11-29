@@ -654,6 +654,24 @@ def bxmp_one_b(seed): return rounds(_bo(), 1, seed + 1000)
 def below_rrzb(seed): return [l for l in _rrz('below_rrz', '')][::-1]
 
 
+# ---- data movement (kernel/movers.cu, plans/data_movement_energy.md). Seeds 900+.
+def mv_smoke(seed):   # 1 round, all kinds once, topology row first
+    b = 'T=1500 reset_s=1'
+    it = [f'name=mvs_idle kind=none msm=none {b}']
+    for k in ('ldg', 'tld'):
+        for s in ('near', 'far', 'mix'): it.append(f'name=mvs_{k} kind={k} src={s} msm=all {b}')
+    for s in ('near', 'far'): it.append(f'name=mvs_tst kind=tst src={s} msm=all {b}')
+    for s in ('near', 'far'): it.append(f'name=mvs_l2 kind=ldg ws=l2 l2mb=8 src={s} msm=all {b}')
+    for k in ('lds', 'tcl', 'tcp'): it.append(f'name=mvs_{k} kind={k} msm=all {b}')
+    it.append(f'name=mvs_duty kind=ldg src=near duty=25 msm=all {b}')
+    for s in ('near', 'far'): it.append(f'name=mvs_lat kind=none msm=none lat={s} {b}')
+    it.append(f'name=mvs_latld kind=ldg src=far msm=all lat=far {b}')
+    it.append(f'name=mvs_mma kind=none hsm=all msm=none {b} data=urand')
+    it.append(f'name=mvs_mmald kind=ldg src=near hsm=all msm=all {b} data=urand')
+    it.append(f'name=mvs_split kind=tld src=near hsm=cnt.112 msm=rest {b} data=urand')
+    return ['mode=topo name=mvs_topo'] + [f'{x} round=0' for x in it]
+
+
 SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l3, 50),
         'rul': (rul, 70), 'wa': (wa, 80), 'wb': (wb, 90), 'e1s': (e1s, 100),
         'g0': (g0, 110), 'k': (k, 120), 't2': (t2, 140), 's3': (s3, 150), 'q4': (q4, 160), 'sm': (sm, 180), 'qs': (qs, 190),
@@ -669,7 +687,8 @@ SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l
         'bxmp_smoke': (bxmp_smoke, 750), 'bxmp': (bxmp, 760), 'bxmp_ref': (bxmp_ref, 770),
         'bxmp_ridge_smoke': (bxmp_ridge_smoke, 775), 'bxmp_ridge': (bxmp_ridge, 780), 'below_ridgeref': (below_ridgeref, 790),
         'bxmp_rrza': (bxmp_rrza, 800), 'below_rrza': (below_rrza, 800), 'bxmp_rrzb': (bxmp_rrzb, 800), 'below_rrzb': (below_rrzb, 800),
-        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880)}
+        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880),
+        'mv_smoke': (mv_smoke, 900)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)

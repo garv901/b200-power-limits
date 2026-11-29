@@ -2,11 +2,14 @@ NVCC ?= /usr/local/cuda/bin/nvcc
 ARCH ?= -gencode arch=compute_100a,code=sm_100a
 LIBS = -L/usr/local/cuda/targets/x86_64-linux/lib/stubs -lnvidia-ml -lcuda
 
-all: build/burst build/schedule build/clock_domains build/ridge/ridge below
+all: build/burst build/movers build/schedule build/clock_domains build/ridge/ridge below
 
 build/burst: kernel/burst.cu kernel/common.cuh kernel/ptx.cuh
 	@mkdir -p build
 	$(NVCC) -Ikernel $(ARCH) -O3 -std=c++17 -lineinfo -o $@ kernel/burst.cu $(LIBS)
+
+build/movers: kernel/movers.cu kernel/common.cuh kernel/ptx.cuh
+	$(NVCC) -Ikernel $(ARCH) -O3 -std=c++17 -lineinfo -o $@ kernel/movers.cu $(LIBS)
 
 build/schedule: kernel/schedule.cu kernel/common.cuh kernel/ptx.cuh
 	@mkdir -p build
