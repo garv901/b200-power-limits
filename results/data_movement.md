@@ -7,7 +7,7 @@ Questions (plan: `plans/data_movement_energy.md`):
 
 Kernel: `kernel/movers.cu`. It has one CTA per SM. Warp 0 runs MMA (the loop of `burst.cu`), warp 1 is a clock probe, and warps 2-7 are the movers.
 Before each set it finds the die of each 4 KB chunk of its 4 GB buffer and of each SM, by latency, in the same process.
-Jobs: 26107 (mvc: 7 boards, 2 rounds) and 26108 (mve, mvb, bmvref: 7 boards, 2 rounds). The smoke job was 26106.
+Jobs: 26107 (mvc: 7 boards, 2 rounds), 26108 (mve, mvb, bmvref: 7 boards, 2 rounds), 26113 (round 2, set mvd + bmvref: 5 boards, 2 rounds). Smoke jobs: 26106, 26112.
 Tables: `results/data_movement_tables.md`. Script: `LM_DATA=<dir> python analysis/data_movement.py`.
 T4 (no GPU): `results/start_dip_by_die_tables.md`, script `analysis/start_dip_by_die.py`.
 Values are median [min, max] over the 7 boards.
@@ -78,6 +78,36 @@ Values are median [min, max] over the 7 boards.
    - One die alone reads at most about 4-4.8 TB/s near and 2.5-3.3 TB/s far. Both dies together read 6.3 TB/s (ld) or 8.3 TB/s (TMA).
 9. **The MMA loop of movers.cu is the loop of burst.cu.** A/B with build/burst (bmvref) gives a ratio of TFLOP/s per MHz per SM of 1.000 [0.998, 1.001] (urand) on 7 boards.
 
+## Round 2 (job 26113, 5 boards; tables in the second part of `results/data_movement_tables.md`)
+
+10. **DSMEM costs as much as L2: 26 pJ/B.** That is 4 x more than `ld.shared` in the same SM (6.1 pJ/B), and the cost is the same for clusters of 2, 4, 8 and 16.
+    - The rate falls as the cluster grows: 4.72 TB/s (cl 2, 148 CTAs) down to 3.50 TB/s (cl 16, 112 CTAs).
+    - Next to MMA in the same CTA, DSMEM also takes SMEM port time: the zero-data rate is 0.932 with no cap.
+11. **Multicast saves energy for each byte that lands in SMEM.**
+    - TMA load from HBM: 62 pJ/B with cl 2 launch, no multicast.
+    - Multicast to 2 CTAs: 44 pJ/B per byte landed. Multicast to 4 CTAs: 27 pJ/B per byte landed.
+    - Thus each extra destination costs about 20-25 pJ/B, close to the DSMEM cost.
+    - Next to MMA: multicast cl 2 at 4.1 TB/s landed costs 9.4 % of the MMA rate. Plain TMA at 3.1 TB/s costs 11.8 %.
+12. **Remote lines are copied into the local L2 (A3), and all SMs of the die share the copy.**
+    - First touch from die X of a far line that is warm in die Y's L2 costs 336 ns, that is 2.3 x a local hit. The second pass costs 150 ns.
+    - A far line read before by another SM of die X (another clock domain) costs 150 ns at the first touch.
+    - Near lines warmed by die Y are local hits (147 ns). Thus a line has its home in the L2 of its own die.
+13. **PCIe is on die Y on every board.**
+    - Host-memory latency: 958 ns from die Y, 1103 ns from die X.
+    - Zero-copy reads: 51.5 GB/s from either die. Copy engine: 55 GB/s in each direction.
+    - Board power stays within about 10 W of idle in all PCIe rows (so energy is at most about 200 pJ/B).
+    - Under full zero-copy load, a single host read takes 34-37 us (queueing).
+    - Host loads on 36 SMs cost the MMA 0.3 %.
+14. **F: the start dip is local to the die, and it is not the cap.**
+    - MMA on the 70 SMs of die X only (no cap: 0 MHz at 400-950 ms): die X -205 MHz at 0-0.1 ms, die Y +3 [-3, 4] MHz.
+    - The same 70 SMs spread over both dies: both dies -135 / -141 MHz.
+    - With MMA on all SMs, both dies dip the same and then the cap (chip-wide) takes over from about 10 ms.
+15. **D: the clock each path follows** (split rows, mover SMs at the cap clock against no cap, full rate on 36 SMs):
+    - TMA HBM, L2, `ld.shared` and `tcgen05` paths follow the SM clock: s 0.87-1.0.
+    - `ld.global` HBM follows it only in part: s 0.60-0.66, latency-bound, as the pointer chase in `results/hbm_clock.md`.
+    - On 36 SMs no path saturates HBM. The full-chip copy (s 0.18, `results/hbm_clock.md`) is the saturated case.
+16. Cluster launch alone does not change the MMA rate (ratio 1.000). The MMA loop A/B against build/burst after the round-2 code change is 1.001 [0.997, 1.002].
+
 ## Production meaning
 
 - Placement matters most for stores and for the producers of an MMA kernel.
@@ -85,6 +115,8 @@ Values are median [min, max] over the 7 boards.
   - At about 5 TB/s that is about 140 W. Under the cap this is about 9 % of the MMA rate (item 4).
 - Data in L2, SMEM or TMEM is cheap. Each step closer to the tensor core cuts the cost per byte by about 4 x (25, 6, 1.4 pJ/B).
 - MMA kernels should use TMA, not `ld.global`, for their tiles (item 6).
+- When several CTAs need the same tile, multicast is cheaper than separate loads, and also cheaper than DSMEM after a local load (items 10, 11).
+- A burst on one die does not slow the other die in the first milliseconds (item 14). Light work placed on the other die keeps its clock until the cap acts.
 
 ## Caveats
 
@@ -92,5 +124,5 @@ Values are median [min, max] over the 7 boards.
 - **Die classification.** Chunks are kept only when both latency passes agree (88 % of the buffer). The arms with only near or only far data use those chunks.
   The address granule test (512 B probes) puts 23-37 of 4096 chunks on both dies. This is in the range of probe noise.
 - **Dies are named per board.** Die X is the die of SM 0's domain D0 on that board. Which physical die that is can differ between boards.
-- **Not run yet:** DSMEM, multicast, PCIe, the A3 replication test, and the D group (the clock each path follows).
+- **PCIe energy is only an upper bound.** The rate is fixed at the link limit (51-55 GB/s), and the power change (about 6-10 W) is near the noise of the counter.
 - **NVML counter.** The counter can read 3-5 % high (`results/ridge.md`). The slopes use the same counter for every rate, so the bias mostly cancels.

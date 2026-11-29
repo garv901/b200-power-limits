@@ -1,6 +1,6 @@
 # Plan: data movement across the domains of the B200: latency, bandwidth, energy, and the power cap (draft)
 
-Status: run 2026-11-29 (jobs 26106-26108), results in `results/data_movement.md`. Mega MoE is out of scope (user, 2026-11-29). Open: DSMEM, multicast, PCIe, A3, D, F.
+Status: run 2026-11-29 (jobs 26106-26108), results in `results/data_movement.md`. Mega MoE is out of scope (user, 2026-11-29). Round 2 (job 26113) ran DSMEM, multicast, PCIe, A3, A4, D, F. Open: B3 (two flows on the NV-HBI), ncu fabric counters.
 
 ## 1. Questions
 

@@ -8,17 +8,17 @@ import collections, glob, json, os, sys
 import numpy as np
 
 DIRS = os.environ.get('LM_DATA', '/scratch/garv901/b200pl/data').split(':')
-JOBS = dict(mvc='26107', mve='26108', mvb='26108', bmvref='26108')
+JOBS = dict(mvc='26107', mve='26108', mvb='26108', bmvref='26108', mvd='26113', bmvref2='26113')
 FL_B = 64 * 2 * 128 * 256 * 16
 
 
 def load(kind):
-    jb = os.environ.get(f'JOB_{kind.upper()}', JOBS[kind]); rows = []
+    jb = os.environ.get(f'JOB_{kind.upper()}', JOBS[kind]); rows = []; fk = kind.rstrip('0123456789') if kind.startswith('bmvref') else kind
     for d in DIRS:
-        for f in sorted(glob.glob(f'{d}/{kind}_{jb}_r*.jsonl')):
+        for f in sorted(glob.glob(f'{d}/{fk}_{jb}_r*.jsonl')):
             for l in open(f):
                 r = json.loads(l)
-                if r.get('mode') == 'move' and not r['reset_ok']: continue
+                if r.get('mode') in ('move', 'copy') and not r['reset_ok']: continue
                 r['gpu'] = r['bus'][5:7]; rows.append(r)
     if not rows: print(f'warning: no rows for {kind} job {jb}', file=sys.stderr)
     return rows
@@ -243,8 +243,111 @@ def clock_follow(E):
     table(['path', 'duty', 'mover clock ratio', 'mover GB/s ratio', 's'], out)
 
 
+def path2(r):
+    k = r['kind']
+    if k == 'dsm': return f"DSMEM cl{r['cl']}"
+    if k == 'mc': return f"TMA multicast cl{r['cl']} (HBM near)"
+    if k == 'hld': return f"zero-copy host load, SMs {r['msm']}"
+    if k == 'tld' and r.get('cl', 1) > 1: return f"TMA HBM near, cl{r['cl']} launch"
+    return path(r)
+
+
+def round2(R):
+    """Set mvd (job JOB_MVD): DSMEM, multicast, PCIe, A3, A4, E for the new paths, F."""
+    if not R: return
+    print('# Round 2 (set mvd)\n')
+    M = [r for r in R if r.get('mode') == 'move' and r['name'] == 'mvd_c']
+    if M:
+        print('## C2. Board power against bytes: DSMEM, multicast, host loads\n')
+        print('Bytes: DSMEM = bytes read from the peer CTA; multicast = bytes landed in SMEM (HBM bytes = landed / cl); host = bytes read over PCIe.\n')
+        out = []
+        for pth, f in sorted({(path2(r), r['fill']) for r in M}):
+            sub = [r for r in M if path2(r) == pth and r['fill'] == f]; e, p0, mx, pm = [], [], [], []
+            for b in sorted({r['gpu'] for r in sub}):
+                ss = [r for r in sub if r['gpu'] == b and r['share4'] == 0]
+                if len({r['duty'] for r in ss}) >= 3:
+                    k, c0 = np.polyfit([r['GBps'] for r in ss], [r['P_W'] for r in ss], 1); e.append(k * 1e3); p0.append(c0)
+                fu = [r for r in sub if r['gpu'] == b and r['duty'] == 100]
+                if fu: mx.append(np.median([r['GBps'] for r in fu])); pm.append(np.median([r['P_W'] for r in fu]))
+            out.append([pth, f, q(e), q(p0), q(mx), q(pm), q([r['grid'] for r in sub])])
+        table(['path', 'fill', 'pJ/B', 'P0 W', 'max GB/s', 'P at max W', 'CTAs'], out)
+    Cp = [r for r in R if r.get('mode') == 'copy']
+    if Cp:
+        print('## PCIe copy engine (cudaMemcpyAsync 256 MB, pinned host buffer)\n')
+        g = per_board(Cp, lambda r: r['kind'], lambda r: r['GBps']); w = per_board(Cp, lambda r: r['kind'], lambda r: r['P_W'])
+        table(['kind', 'GB/s', 'P W'], [[k, q(list(g[k].values())), q(list(w[k].values()))] for k in sorted(g)])
+    L = [r for r in R if r.get('mode') == 'move' and r['name'] == 'mvd_lat']
+    if L:
+        print('## A4. Latency from each die (one SM, 2 dependent cold loads, ns per load)\n')
+        g = per_board(L, lambda r: (r['latsm'], r['lat'], r['kind']), lambda r: r['lat_ns'])
+        table(['probe SM die', 'data', 'background', 'ns'], [[k[0], k[1], 'host loads on all SMs' if k[2] == 'hld' else 'none', q(list(v.values()))] for k, v in sorted(g.items())])
+    P = [r for r in R if r.get('mode') == 'repl']
+    if P:
+        print('## A3. Remote-line copies in the local L2: pointer chase from the first SM of die X, ns per load\n')
+        print('warm: none = cold (L2 flushed); self = the probe SM read the set before; otherX = another SM of die X (other clock domain); Y = an SM of die Y.\n')
+        g = collections.defaultdict(lambda: collections.defaultdict(list))
+        for r in P:
+            for c in r['cases']: g[(c['far'], c['warm'], c['mb'])]['p1'].append(c['pass1_ns']); g[(c['far'], c['warm'], c['mb'])]['p2'].append(c['pass2_ns'])
+        table(['data', 'warm', 'set MB', 'pass 1 ns', 'pass 2 ns'], [['far' if k[0] else 'near', k[1], f'{k[2]:g}', q(v['p1']), q(v['p2'])] for k, v in sorted(g.items())])
+        h = collections.defaultdict(list)
+        for r in P:
+            for c in r['host']: h[c['die']].append(c['pass1_ns'])
+        table(['SM die', 'host memory chase ns (32 MB, cold)'], [['XY'[k], q(v)] for k, v in sorted(h.items())])
+    E = [r for r in R if r.get('mode') == 'move' and r['name'] == 'mvd_e']
+    if E:
+        print('## E2. MMA + new paths (rate = TFLOP/s / base of the same layout and launch)\n')
+        bkey = lambda r: (r['hsm'], r.get('cl', 1) if r['msm'] != 'rest' else 1)
+        base = per_board([r for r in E if r['kind'] == 'none'], lambda r: bkey(r) + (r['data'],), lambda r: r['TFLOPs'])
+        out = []
+        for k in sorted({(path2(r), r['duty'], r['hsm'], r['msm'], r.get('cl', 1)) for r in E if r['kind'] != 'none'}):
+            sel = lambda d: [r for r in E if (path2(r), r['duty'], r['hsm'], r['msm'], r.get('cl', 1)) == k and r['data'] == d]
+            tu = per_board(sel('urand'), lambda r: 0, lambda r: r['TFLOPs']).get(0, {}); tz = per_board(sel('zero'), lambda r: 0, lambda r: r['TFLOPs']).get(0, {})
+            bk = (k[2], k[4] if k[3] != 'rest' else 1)
+            bu, bz = base.get(bk + ('urand',), {}), base.get(bk + ('zero',), {})
+            gbs = per_board(sel('urand'), lambda r: 0, lambda r: r['GBps']).get(0, {}); s4z = per_board(sel('zero'), lambda r: 0, lambda r: r['share4']).get(0, {})
+            out.append([k[0], k[1], k[2], k[3], q([tu[b] / bu[b] for b in tu if b in bu]), q([tz[b] / bz[b] for b in tz if b in bz]), q(list(s4z.values())), q(list(gbs.values()))])
+        table(['path', 'duty', 'MMA SMs', 'mover SMs', 'rate urand', 'rate zero', '0x4 share zero', 'GB/s urand'], out)
+        cb = per_board([r for r in E if r['kind'] == 'none' and r['hsm'] == 'all'], lambda r: (r.get('cl', 1), r['data']), lambda r: r['TFLOPs'])
+        if (2, 'urand') in cb and (1, 'urand') in cb:
+            print('Cluster launch alone (cl 2, no movers) / normal launch, MMA TFLOP/s: urand ' + q([cb[(2, 'urand')][b] / cb[(1, 'urand')][b] for b in cb[(2, 'urand')] if b in cb[(1, 'urand')]])
+                  + ', zero ' + q([cb[(2, 'zero')][b] / cb[(1, 'zero')][b] for b in cb.get((2, 'zero'), {}) if b in cb.get((1, 'zero'), {})]) + '\n')
+    F = [r for r in R if r.get('mode') == 'move' and r['name'] == 'mvd_f']
+    if F: transients(F)
+
+
+def transients(F):
+    """F: clock by die after the start (50 us bins). Die series = SM-count-weighted mean of the domain series of the die (row's dom_die).
+    dX / dY = urand - zero (MHz), per board median over rounds."""
+    import os
+    W = [(0, 0.1), (0.1, 0.3), (0.3, 1), (1, 2), (2, 10), (10, 100), (400, 950)]
+    vals = collections.defaultdict(lambda: collections.defaultdict(list))
+    for r in F:
+        p = r['trace']
+        if not os.path.exists(p): continue
+        tr = np.fromfile(p, dtype=np.float32).reshape(9, r['nbin']); t = (np.arange(r['nbin']) + 0.5) * r['bin_us'] * 1e-3
+        dd = r['dom_die']
+        for w0, w1 in W:
+            m = (t >= w0) & (t < w1)
+            for die in (0, 1):
+                xs = [tr[d][m][tr[d][m] > 0].mean() for d in range(8) if dd[d] == die and (tr[d][m] > 0).any()]
+                vals[(r['hsm'], r['kind'], r['msm'], die, (w0, w1), r['data'])][r['gpu']].append(np.mean(xs) if xs else np.nan)
+    print('## F. Start dip by die (urand - zero, MHz; 50 us bins)\n')
+    keys = sorted({k[:3] for k in vals})
+    out = []
+    for k in keys:
+        for die in (0, 1):
+            row = [k[0], k[1], k[2], 'XY'[die]]
+            for w in W:
+                u = vals.get(k + (die, w, 'urand'), {}); z = vals.get(k + (die, w, 'zero'), {})
+                row.append(q([np.median(u[b]) - np.median(z[b]) for b in u if b in z]))
+            out.append(row)
+    table(['MMA SMs', 'mover', 'mover SMs', 'die'] + [f'{a}-{b} ms' for a, b in W], out)
+
+
 if __name__ == '__main__':
     print('# Data movement tables (generated by analysis/data_movement.py)\n')
     C = load('mvc'); topo(C); energy(C)
     E = load('mve'); Bref = load('bmvref'); mma(E, Bref); burstref(Bref, E); predict(C, E); clock_follow(E)
     scaling(load('mvb'))
+    R2 = load('mvd'); round2(R2)
+    burstref(load('bmvref2'), [r for r in R2 if r.get('name') == 'mvd_e' and r.get('cl', 1) == 1 and r['msm'] == 'none' and r['hsm'] == 'all' and not r.update(name='mve_base')])
