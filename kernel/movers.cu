@@ -34,8 +34,9 @@ constexpr size_t BUF = 4ull << 30;
 constexpr uint32_t NCH = (uint32_t)(BUF / CHUNK);
 constexpr int NW = 6, SLOTS = 5;   // mover warps 2..7; TMA slots per warp (6 x 5 x 4 KB = 120 KB)
 constexpr int OUTN = 10;           // per CTA: bytes_win, batches_win, clk0, gt0, clk1, gt1, lat_cyc, lat_n, bytes_all, smid
-enum { MV_NONE = 0, MV_LDG, MV_STG, MV_TLD, MV_TST, MV_LDS, MV_TCL, MV_TCP };
-static const char* KN[] = {"none", "ldg", "stg", "tld", "tst", "lds", "tcl", "tcp"};
+enum { MV_NONE = 0, MV_LDG, MV_STG, MV_TLD, MV_TST, MV_LDS, MV_TCL, MV_TCP, MV_DSM, MV_MC, MV_HLD, NKIND };
+static const char* KN[] = {"none", "ldg", "stg", "tld", "tst", "lds", "tcl", "tcp", "dsm", "mc", "hld"};
+constexpr size_t HBUF = 1ull << 30;   // pinned, mapped host buffer (kind hld, lat=host, copy rows)
 
 DEVI uint32_t ldcg32(const void* p) { uint32_t v; asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 DEVI u64 ldcg64(const void* p) { u64 v; asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); return v; }
@@ -45,6 +46,14 @@ DEVI u64 use64(u64 v) { u64 r; asm volatile("add.u64 %0, %1, 1;" : "=l"(r) : "l"
 DEVI void bulk_g2s(uint32_t dst, const void* src, uint32_t bytes, uint64_t* bar) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" :: "r"(dst), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
 }
+DEVI uint32_t cl_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+DEVI uint32_t mapa_u32(uint32_t a, uint32_t rank) { uint32_t r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
+DEVI void cl_sync() { asm volatile("barrier.cluster.arrive.release;\n\tbarrier.cluster.wait.acquire;" ::: "memory"); }
+DEVI void bulk_g2s_mc(uint32_t dst, const void* src, uint32_t bytes, uint64_t* bar, uint16_t m) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1], %2, [%3], %4;" :: "r"(dst), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "h"(m) : "memory");
+}
+DEVI void mbar_arrive_remote(uint32_t a) { asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" :: "r"(a) : "memory"); }
+DEVI bool mbar_wait_until(uint64_t* bar, uint32_t ph, u64 deadline) { const uint32_t a = smem_u32(bar); while (!mbar_try_wait(a, ph)) if (gt() > deadline) return false; return true; }
 DEVI void bulk_s2g(void* dst, uint32_t src, uint32_t bytes) {
   asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"(src), "r"(bytes) : "memory");
 }
@@ -114,6 +123,7 @@ struct MP {
   const unsigned char *sm_mma, *sm_mv, *sm_lat; const unsigned *sm_off, *sm_len, *sm_rot;
   u64* t0; volatile u64* h_t0; volatile int* h_flag;
   u64* out; u64* ring; unsigned* rcount; float* sink; int tcols;
+  int cl, lat_host; const uint8_t* hbuf; unsigned hmask;   // cluster size; latency probe on host memory; host buffer (device pointer), chunk mask
 };
 DEVI u64 gt_w() { return __shfl_sync(0xffffffffu, gt(), 0); }
 
@@ -121,7 +131,7 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = (uint8_t*)(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
   uint8_t* Bs = smem; uint8_t* As = smem + BBYTES;
-  __shared__ uint64_t bar[2], fin, bmv[NW * SLOTS]; __shared__ uint32_t s_tmem; __shared__ unsigned s_sm;
+  __shared__ uint64_t bar[2], fin, bmv[NW * SLOTS], emv[NW * SLOTS]; __shared__ uint32_t s_tmem; __shared__ unsigned s_sm;
   const int b = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
   if (tid == 0) s_sm = smid();
   const unsigned seed = hash32(b * 1000003u + 12345u);
@@ -134,13 +144,14 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
   fence_proxy_async_smem();
   if (tid == 0) {
     mbar_init(&bar[0], 1); mbar_init(&bar[1], 1); mbar_init(&fin, 1);
-    for (int i = 0; i < NW * SLOTS; i++) mbar_init(&bmv[i], 1);
+    for (int i = 0; i < NW * SLOTS; i++) { mbar_init(&bmv[i], 1); mbar_init(&emv[i], p.cl); }
     fence_mbar_init();
     u64 tv = gt() + 400000ull; u64 old = atomicCAS(p.t0, 0ull, tv);
     if (old == 0ull) { *p.h_t0 = tv; __threadfence_system(); *p.h_flag = 1; __threadfence_system(); }
   }
   if (w == 0) { tmem_alloc(&s_tmem, p.tcols); tmem_relinquish(); }
   tc_fence_before(); __syncthreads(); tc_fence_after();
+  if (p.cl > 1) cl_sync();   // peers' smem and barriers ready
   const u64 t0 = *(volatile u64*)p.t0, tend = t0 + p.total_ns, tw0 = t0 + p.w0_ns, tw1 = t0 + p.w1_ns;
   const unsigned sm = s_sm;
   u64* out = p.out + (u64)b * OUTN;
@@ -185,7 +196,7 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
       for (;;) {
         const u64 g = gt();
         if (g >= tend) break;
-        const uint8_t* q = p.buf + (u64)p.arr[off + j] * CHUNK + (ln & 15) * 128;
+        const uint8_t* q = (p.lat_host ? p.hbuf + (u64)(p.arr[off + j] & p.hmask) * CHUNK : p.buf + (u64)p.arr[off + j] * CHUNK) + (ln & 15) * 128;
         if (++j >= len) { j = 0; ln++; }
         const u64 c0 = clk();
         const uint32_t v = ldcg32(q); const uint32_t v2 = ldcg32(q + 2048 + (v & p.mask));
@@ -202,8 +213,9 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
     u64 bw = 0, ball = 0; uint32_t acc = 0;
     const int duty = p.duty;
     auto limit = [&](u64 st) { if (duty < 100) { const u64 now = gt(); const u64 until = now + (now - st) * (u64)(100 - duty) / (u64)duty; while (gt() < until) __nanosleep(500); } };
-    if (p.kind == MV_LDG || p.kind == MV_STG) {
+    if (p.kind == MV_LDG || p.kind == MV_STG || p.kind == MV_HLD) {
       const bool st = p.kind == MV_STG;
+      uint8_t* const bb = p.kind == MV_HLD ? (uint8_t*)p.hbuf : p.buf; const uint32_t cm = p.kind == MV_HLD ? p.hmask : 0xffffffffu;
       uint4 sv[8];
 #pragma unroll
       for (int k = 0; k < 8; k++) sv[k] = *(const uint4*)(smem + STG_OFF + ((wi * 8 + k) * 512 + lane * 16) % (NSTG * CHUNK));
@@ -211,7 +223,7 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
         const u64 now = gt_w();
         if (now >= tend) break;
         const uint32_t c0 = nextc(), c1 = nextc();
-        uint8_t* q0 = p.buf + (u64)c0 * CHUNK + lane * 16; uint8_t* q1 = p.buf + (u64)c1 * CHUNK + lane * 16;
+        uint8_t* q0 = bb + (u64)(c0 & cm) * CHUNK + lane * 16; uint8_t* q1 = bb + (u64)(c1 & cm) * CHUNK + lane * 16;
         if (!st) {
           uint4 v[16];
 #pragma unroll
@@ -298,6 +310,45 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
         ball += 8ull * CHUNK; if (now >= tw0 && now < tw1) bw += 8ull * CHUNK;
         limit(now);
       }
+    } else if (p.kind == MV_DSM) {   // ld.shared::cluster.v4 from the staging area of a peer CTA (cl 2: the other SM of the TPC; else rank ^ cl/2)
+      const uint32_t rk = cl_rank(), peer = p.cl == 2 ? (rk ^ 1u) : (rk ^ (uint32_t)(p.cl / 2));
+      const uint32_t sb = mapa_u32(smem_u32(smem) + STG_OFF, peer); const int wt = tid - 64; u64 it = 0;
+      for (;;) {
+        const u64 now = gt_w();
+        if (now >= tend) break;
+#pragma unroll 1
+        for (int r = 0; r < 8; r++) {
+#pragma unroll
+          for (int k = 0; k < 8; k++) { const uint32_t o = (uint32_t)(((it * 64 + r * 8 + k) * (u64)(NW * 32 * 16) + (u64)wt * 16) & (NSTG * CHUNK - 1)); uint32_t x0, x1, x2, x3;
+            asm volatile("ld.shared::cluster.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(sb + o)); acc ^= x0 ^ x1 ^ x2 ^ x3; }
+        }
+        it++; ball += 64ull * 16 * 32; if (now >= tw0 && now < tw1) bw += 64ull * 16 * 32;
+        limit(now);
+      }
+    } else if (p.kind == MV_MC) {   // TMA 1D bulk load with multicast to all CTAs of the cluster; rank 0 issues; bytes = bytes landed in this CTA's smem
+      if (lane == 0) {
+        const uint32_t rk = cl_rank(); const uint16_t msk = (uint16_t)((1u << p.cl) - 1u);
+        const uint32_t base = smem_u32(smem) + STG_OFF + wi * SLOTS * CHUNK; uint64_t* fb = &bmv[wi * SLOTS]; uint64_t* eb = &emv[wi * SLOTS];
+        uint32_t fpar = 0, epar = 0; const u64 dl = tend + 2000000ull;
+        for (int s = 0; s < SLOTS; s++) mbar_arrive_expect_tx(&fb[s], CHUNK);
+        if (rk == 0) for (int s = 0; s < SLOTS; s++) bulk_g2s_mc(base + s * CHUNK, p.buf + (u64)nextc() * CHUNK, CHUNK, &fb[s], msk);
+        int s = 0;
+        for (;;) {
+          if (!mbar_wait_until(&fb[s], (fpar >> s) & 1, dl)) break;
+          fpar ^= 1u << s;
+          const u64 now = gt();
+          ball += CHUNK; if (now >= tw0 && now < tw1) bw += CHUNK;
+          mbar_arrive_expect_tx(&fb[s], CHUNK);
+          mbar_arrive_remote(mapa_u32(smem_u32(&eb[s]), 0));
+          if (rk == 0 && now < tend) {
+            if (!mbar_wait_until(&eb[s], (epar >> s) & 1, dl)) break;
+            epar ^= 1u << s;
+            bulk_g2s_mc(base + s * CHUNK, p.buf + (u64)nextc() * CHUNK, CHUNK, &fb[s], msk);
+            limit(now);
+          }
+          s = (s + 1 == SLOTS) ? 0 : s + 1;
+        }
+      }
     }
     if (acc == 0x9e3779b9u) p.sink[b] = (float)acc;
     // per-warp byte counts: TMA kinds count on lane 0 only, the others are identical in every lane (count once)
@@ -305,6 +356,7 @@ __global__ void __launch_bounds__(NT, 1) move_kernel(const __grid_constant__ MP 
   }
   __syncwarp();
   tc_fence_before(); __syncthreads(); tc_fence_after();
+  if (p.cl > 1) cl_sync();   // no CTA leaves while a peer may still read its smem or signal its barriers
   if (w == 0) tmem_dealloc(s_tmem, p.tcols);
 }
 
@@ -489,6 +541,72 @@ static void topo_row(Dev& D, Topo& T, uint8_t* buf, unsigned mask, const Cfg& c,
   out += "}"; puts(out.c_str()); fflush(stdout);
 }
 
+// ---- A3 (replication of remote lines in the local L2) and A4 (host memory latency from each die). One row.
+// For each case: build a random chain over the 128 B lines of a set, flush L2 (stream 1 GB of the buffer tail), optionally warm the set
+// from another SM, then time pass 1 (first touch by the probe SM) and pass 2 (again) from the probe SM (first SM of die X).
+static void repl_row(Dev& D, Topo& T, uint8_t* buf, uint8_t* hdev, const Cfg& c, int idx) {
+  std::string out = "{\"mode\":\"repl\",\"bus\":\"" + std::string(D.bus) + "\",\"idx\":" + std::to_string(idx) + ",\"name\":\"" + c.s("name", "repl") + "\",\"dom_die\":" + jarr(T.dom_die, "%d") + ",\"cases\":[";
+  int sX = -1, sX2 = -1, sY = -1;
+  for (int s = 0; s < 256; s++) { if (T.sm_die[s] == 0) { if (sX < 0) sX = s; else if (sX2 < 0 && D.dom_of[s] != D.dom_of[sX]) sX2 = s; } if (T.sm_die[s] == 1 && sY < 0) sY = s; }
+  u64* d_out; CK(cudaMalloc(&d_out, 24)); u64* d_ord; CK(cudaMalloc(&d_ord, (64ull << 20) / 128 * 8)); unsigned* d_sink; CK(cudaMalloc(&d_sink, 4));
+  CK(cudaFuncSetAttribute(k_chase, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES));
+  std::mt19937_64 rng(777); bool first = true;
+  auto flush = [&]() { k_flush<<<4 * D.nsm, 256>>>((const uint4*)(buf + (3ull << 30)), 1ull << 30, d_sink); CK(cudaDeviceSynchronize()); };
+  auto chase = [&](const uint8_t* base, int sm, u64 start, uint32_t nwarm, uint32_t nt) { k_chase<<<D.nsm, 32, SMEM_BYTES>>>(base, sm, start, nwarm, nt, d_out); CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+    u64 r[3]; CK(cudaMemcpy(r, d_out, 24, cudaMemcpyDeviceToHost)); return (double)r[1] / std::max<uint32_t>(nt, 1); };
+  for (double mb : {2.0, 8.0, 32.0}) for (int far = 0; far < 2; far++) for (const char* warm : {"none", "self", "otherX", "Y"}) {
+    const auto& L = far ? T.Y : T.X;
+    const uint32_t nch = (uint32_t)(mb * (1 << 20) / CHUNK), nl = nch * 32;
+    std::vector<u64> ord; ord.reserve(nl); const uint32_t st = (uint32_t)(rng() % (L.size() / 4));   // first quarter of the list: below 3 GB, out of the flush region
+    for (uint32_t i = 0; i < nch; i++) for (uint32_t l = 0; l < 32; l++) ord.push_back((u64)L[st + i] * CHUNK + l * 128);
+    std::shuffle(ord.begin(), ord.end(), rng);
+    CK(cudaMemcpy(d_ord, ord.data(), nl * 8, cudaMemcpyHostToDevice));
+    k_write_chain<<<4 * D.nsm, 256>>>(buf, d_ord, nl); CK(cudaDeviceSynchronize());
+    flush();
+    const std::string w = warm;
+    if (w == "self") chase(buf, sX, ord[0], nl, 1);
+    else if (w == "otherX") chase(buf, sX2, ord[0], nl, 1);
+    else if (w == "Y") chase(buf, sY, ord[0], nl, 1);
+    const double p1 = chase(buf, sX, ord[0], 0, nl), p2 = chase(buf, sX, ord[0], 0, nl);
+    char b[256]; snprintf(b, sizeof b, "%s{\"mb\":%.3g,\"far\":%d,\"warm\":\"%s\",\"pass1_ns\":%.1f,\"pass2_ns\":%.1f}", first ? "" : ",", mb, far, warm, p1, p2); out += b; first = false;
+  }
+  out += "],\"host\":[";
+  // A4: host memory chase (cold lines, 32 MB of the pinned buffer) from the first SM of die X and of die Y
+  first = true;
+  for (int who = 0; who < 2; who++) {
+    const uint32_t nl = 8192; std::vector<u64> ord(nl); for (uint32_t i = 0; i < nl; i++) ord[i] = (u64)i * 4096 + (rng() % 32) * 128;
+    std::shuffle(ord.begin(), ord.end(), rng);
+    CK(cudaMemcpy(d_ord, ord.data(), nl * 8, cudaMemcpyHostToDevice));
+    k_write_chain<<<4 * D.nsm, 256>>>(hdev, d_ord, nl); CK(cudaDeviceSynchronize()); flush();
+    const int sm = who ? sY : sX; const double p1 = chase(hdev, sm, ord[0], 0, nl), p2 = chase(hdev, sm, ord[0], 0, nl);
+    char b[200]; snprintf(b, sizeof b, "%s{\"sm\":%d,\"die\":%d,\"pass1_ns\":%.1f,\"pass2_ns\":%.1f}", first ? "" : ",", sm, who, p1, p2); out += b; first = false;
+  }
+  char b[128]; snprintf(b, sizeof b, "],\"smX\":%d,\"smX2\":%d,\"smY\":%d}", sX, sX2, sY); out += b;
+  puts(out.c_str()); fflush(stdout);
+  CK(cudaFree(d_out)); CK(cudaFree(d_ord)); CK(cudaFree(d_sink));
+}
+
+// ---- copy-engine rows: cudaMemcpyAsync of cmb MB between the pinned host buffer and the device buffer for T ms (kind h2d | d2h)
+static void copy_row(Dev& D, Nvml& nv, uint8_t* buf, uint8_t* hbuf, const Cfg& c, int idx) {
+  const std::string k = c.s("kind", "h2d"); const size_t cb = (size_t)(c.d("cmb", 256) * (1 << 20)); const double Tms = c.d("T", 2000), w0f = c.d("w0", 0.4), w1f = c.d("w1", 0.95);
+  cudaStream_t st; CK(cudaStreamCreate(&st));
+  std::this_thread::sleep_for(std::chrono::duration<double>(c.d("reset_s", 1.0)));
+  const double hr = now_s(); auto rs = nv.summary(hr - 0.1, hr); nv.clear();
+  const double t0 = now_s(); double ta = -1, tb = -1; u64 ea = 0, eb = 0; double bytes = 0; size_t off = 0;
+  while (now_s() < t0 + Tms * 1e-3) {
+    uint8_t* d = buf + off; off = (off + cb) % (2ull << 30);
+    if (k == "h2d") CK(cudaMemcpyAsync(d, hbuf, cb, cudaMemcpyHostToDevice, st)); else CK(cudaMemcpyAsync(hbuf, d, cb, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    const double t = now_s();
+    if (ta < 0 && t >= t0 + Tms * w0f * 1e-3) { ta = t; ea = nv.energy_mj(); }
+    else if (ta >= 0 && tb < 0) { bytes += cb; if (t >= t0 + Tms * w1f * 1e-3) { tb = t; eb = nv.energy_mj(); } }
+  }
+  auto sm = nv.summary(ta, tb);
+  char b[1024]; snprintf(b, sizeof b, "{\"mode\":\"copy\",\"bus\":\"%s\",\"idx\":%d,\"name\":\"%s\",\"round\":%d,\"kind\":\"%s\",\"cmb\":%.0f,\"reset_ok\":%s,\"GBps\":%.2f,\"P_W\":%.2f,\"w_avg\":%.2f,\"share4\":%.4f,\"nvml_mhz\":%.1f,\"temp\":%.1f,\"win_s\":%.3f}",
+           D.bus, idx, c.s("name", "").c_str(), (int)c.d("round", -1), k.c_str(), cb / 1048576.0, (rs.rsn_or & 4) ? "false" : "true", bytes / (tb - ta) * 1e-9, (eb - ea) * 1e-3 / (tb - ta), sm.w_avg, sm.share4, sm.mhz_avg, sm.temp, tb - ta);
+  puts(b); fflush(stdout); CK(cudaStreamDestroy(st));
+}
+
 int main() {
   Dev D = init_dev(); g_nsm = D.nsm;
   CK(cudaFuncSetAttribute(move_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES));
@@ -496,6 +614,10 @@ int main() {
   const char* outdir = getenv("LM_OUT"); const char* tag = getenv("LM_TAG");
   const std::string od = outdir ? outdir : ".", tg = tag ? tag : "movers";
   uint8_t* buf; CK(cudaMalloc(&buf, BUF));
+  uint8_t* hbuf; CK(cudaHostAlloc((void**)&hbuf, HBUF, cudaHostAllocMapped)); uint8_t* hdev; CK(cudaHostGetDevicePointer((void**)&hdev, hbuf, 0));
+  { uint64_t x = 88172645463325252ull; for (size_t i = 0; i < HBUF / 8; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; ((uint64_t*)hbuf)[i] = x; } }
+  CK(cudaFuncSetAttribute(move_kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  std::map<int, int> ncl_of;   // cluster size -> max active clusters of move_kernel
   int cur_fill = 1; k_fill<<<4 * D.nsm, 256>>>((uint32_t*)buf, BUF / 4, cur_fill); CK(cudaDeviceSynchronize());
   const unsigned mask = 0;   // runtime zero: the second line address depends on the first load
   const double tc0 = now_s(); Topo T = classify(D, buf, mask); const double tcls = now_s() - tc0;
@@ -525,13 +647,16 @@ int main() {
     Cfg c(line);
     const std::string mode = c.s("mode", "move");
     if (mode == "topo") { topo_row(D, T, buf, mask, c, idx++); cur_fill = -1; continue; }
+    if (mode == "repl") { repl_row(D, T, buf, hdev, c, idx++); cur_fill = -1; continue; }
+    if (mode == "copy") { copy_row(D, nv, buf, hbuf, c, idx++); cur_fill = -1; continue; }
     const std::string kname = c.s("kind", "none"), src = c.s("src", "near"), ws = c.s("ws", "hbm"), lat = c.s("lat", "none"), fills = c.s("fill", "urand"), dstr = c.s("data", "urand");
-    int kind = -1; for (int k = 0; k < 8; k++) if (kname == KN[k]) kind = k;
+    int kind = -1; for (int k = 0; k < NKIND; k++) if (kname == KN[k]) kind = k;
     if (kind < 0) { fprintf(stderr, "bad kind %s\n", kname.c_str()); return 1; }
     const int fill = fills == "zero" ? 0 : fills == "const" ? 2 : 1;
     if (fill != cur_fill) { k_fill<<<4 * D.nsm, 256>>>((uint32_t*)buf, BUF / 4, fill); CK(cudaDeviceSynchronize()); cur_fill = fill; }
     // SM roles
-    const int lat_sm = D.doms[0][0];
+    const std::string latsm = c.s("latsm", "X");
+    int lat_sm = D.doms[0][0]; if (latsm == "Y") for (int x = 0; x < 256; x++) if (T.sm_die[x] == 1) { lat_sm = x; break; }
     std::vector<int> excl; if (lat != "none") excl.push_back(lat_sm);
     std::vector<int> hs = smset(c.s("hsm", "none"), D, T, excl, {}), ms = smset(c.s("msm", "all"), D, T, excl, hs);
     std::vector<unsigned char> mma(256, 0), mv(256, 0), la(256, 0); for (int x : hs) mma[x] = 1; for (int x : ms) mv[x] = 1; if (lat != "none") la[lat_sm] = 1;
@@ -563,12 +688,21 @@ int main() {
     p.buf = buf; p.arr = d_arr; p.sm_mma = d_mma; p.sm_mv = d_mv; p.sm_lat = d_lat; p.sm_off = d_off; p.sm_len = d_len; p.sm_rot = d_rot;
     p.t0 = d_t0; p.h_t0 = hd; p.h_flag = (volatile int*)(hd + 1); p.out = d_out; p.ring = d_ring; p.rcount = d_rc; p.sink = d_sink;
     p.tcols = (kind == MV_TCL || kind == MV_TCP) ? 512 : 256;
+    p.cl = std::max(1, (int)c.d("cl", 1)); p.lat_host = lat == "host"; p.hbuf = hdev; p.hmask = (unsigned)(HBUF / CHUNK - 1);
+    if ((kind == MV_DSM || kind == MV_MC) && p.cl < 2) { fprintf(stderr, "kind %s needs cl >= 2\n", kname.c_str()); return 1; }
+    cudaLaunchConfig_t lc = {}; cudaLaunchAttribute lat_[1]; lc.blockDim = dim3(NT); lc.dynamicSmemBytes = SMEM_BYTES; lc.gridDim = dim3(D.nsm);
+    if (p.cl > 1) {
+      lat_[0].id = cudaLaunchAttributeClusterDimension; lat_[0].val.clusterDim.x = p.cl; lat_[0].val.clusterDim.y = 1; lat_[0].val.clusterDim.z = 1; lc.attrs = lat_; lc.numAttrs = 1;
+      if (!ncl_of.count(p.cl)) { int n = 0; lc.gridDim = dim3(p.cl); CK(cudaOccupancyMaxActiveClusters(&n, (void*)move_kernel, &lc)); ncl_of[p.cl] = n; }
+      lc.gridDim = dim3(std::min(D.nsm, ncl_of[p.cl] * p.cl));
+    }
+    const int grid = (int)lc.gridDim.x;
     CK(cudaMemset(d_t0, 0, 8)); CK(cudaMemset(d_out, 0, 256 * OUTN * 8)); CK(cudaMemset(d_rc, 0, D.nsm * 4)); CK(cudaDeviceSynchronize());
     const double reset_s = c.d("reset_s", 1.0);
     std::this_thread::sleep_for(std::chrono::duration<double>(reset_s));
     const double hr = now_s(); auto rs = nv.summary(hr - 0.1, hr);
     *h_flag = 0; nv.clear();
-    move_kernel<<<D.nsm, NT, SMEM_BYTES>>>(p); CK(cudaGetLastError());
+    CK(cudaLaunchKernelEx(&lc, move_kernel, p)); CK(cudaGetLastError());
     const double tw = now_s();
     while (*h_flag == 0) if (now_s() - tw > 10) { fprintf(stderr, "kernel did not start\n"); return 1; }
     const u64 t0g = *(volatile u64*)h; const double h0 = t0g * 1e-9 - off;
@@ -611,6 +745,7 @@ int main() {
              grp(sx.size() + sy.size() ? [&] { std::vector<int> a = sx; a.insert(a.end(), sy.begin(), sy.end()); return a; }() : sx), grp(hs), grp(ms), grp(sidle), grp(sx), grp(sy),
              lat != "none" ? lat_sm : -1, latn ? latc / latn / 2 : -1, (latn && lat_mhz > 0) ? latc / latn / 2 / lat_mhz * 1e3 : -1, latn, fn, nbin, bin_ns * 1e-3);
     js = b;
+    js += ",\"cl\":" + std::to_string(p.cl) + ",\"grid\":" + std::to_string(grid) + ",\"latsm\":\"" + latsm + "\"";
     js += ",\"mhz_dom\":" + jarr(dm, "%.1f") + ",\"dom_die\":" + jarr(T.dom_die, "%d") + ",\"dom_variant\":\"" + std::string(1, D.variant) + "\"";
     { std::vector<double> bx, by; for (int bb = 0; bb < D.nsm; bb++) { const u64* q = &o[(size_t)bb * OUTN]; if (q[0]) (T.sm_die[q[9]] == 0 ? bx : by).push_back((double)q[0]); }
       double sxb = 0, syb = 0; for (double x : bx) sxb += x; for (double y : by) syb += y;

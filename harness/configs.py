@@ -723,6 +723,51 @@ def bmvref(seed):   # build/burst on the same boards: MMA per SM-cycle against m
     return rounds([PAIR('name=bmvref n=148 pat=G50,H2000,G100 gap=quiet reset_s=2')], 3, seed)
 
 
+# Round 2 (plans/data_movement_energy.md): DSMEM, TMA multicast, PCIe (zero-copy loads from each die, copy engine), A3 replication,
+# A4 latency from die Y and of host memory, F fine clock traces. kind=mc needs msm=all (every CTA of a cluster takes part).
+def mvd_smoke(seed):
+    b = 'T=1000 reset_s=1'
+    it = ['mode=repl name=mvds_repl', f'mode=copy name=mvds_copy kind=h2d {b}', f'mode=copy name=mvds_copy kind=d2h {b}']
+    for cl in (2, 16): it.append(f'name=mvds_dsm kind=dsm cl={cl} msm=all {b}')
+    for cl in (2, 4): it.append(f'name=mvds_mc kind=mc cl={cl} src=near msm=all {b}')
+    it.append(f'name=mvds_tld2 kind=tld cl=2 src=near msm=all {b}')
+    for m in ('X', 'Y'): it.append(f'name=mvds_hld kind=hld msm={m} {b}')
+    for ls in ('X', 'Y'): it.append(f'name=mvds_lat kind=none msm=none lat=host latsm={ls} {b}')
+    it.append(f'name=mvds_lat kind=none msm=none lat=far latsm=Y {b}')
+    it.append(f'name=mvds_f kind=none hsm=X msm=none ring_us=20 bin_us=50 {b} data=urand')
+    it.append(f'name=mvds_mmamc kind=mc cl=2 src=near hsm=all msm=all {b} data=urand')
+    return [f'{x} round=0' for x in it]
+
+
+def mvd(seed):
+    b = 'T=2000 reset_s=1'
+    it = []
+    for f in ('urand', 'zero'):   # C rows (no MMA)
+        for d in (25, 50, 100):
+            for cl in (2, 4, 8, 16): it.append(f'name=mvd_c kind=dsm cl={cl} duty={d} msm=all fill={f} {b}')
+            for cl in (2, 4): it.append(f'name=mvd_c kind=mc cl={cl} src=near duty={d} msm=all fill={f} {b}')
+            it.append(f'name=mvd_c kind=tld cl=2 src=near duty={d} msm=all fill={f} {b}')
+        for d in (10, 25, 50, 100):
+            for m in ('X', 'Y', 'all'): it.append(f'name=mvd_c kind=hld msm={m} duty={d} fill={f} {b}')
+    it += [f'mode=copy name=mvd_copy kind={k} {b}' for k in ('h2d', 'd2h')]
+    for ls in ('X', 'Y'):   # A4 latency (unloaded) from each die, HBM near / far and host memory
+        for lt in ('near', 'far', 'host'): it.append(f'name=mvd_lat kind=none msm=none lat={lt} latsm={ls} {b}')
+        it.append(f'name=mvd_lat kind=hld msm=all lat=host latsm={ls} {b}')
+    eb = 'T=2000 reset_s=2'
+    for d in (25, 100):   # E rows for the new paths (same layout; split for dsm)
+        it.append(PAIR(f'name=mvd_e kind=dsm cl=2 duty={d} hsm=all msm=all {eb}'))
+        it.append(PAIR(f'name=mvd_e kind=mc cl=2 src=near duty={d} hsm=all msm=all {eb}'))
+        it.append(PAIR(f'name=mvd_e kind=tld cl=2 src=near duty={d} hsm=all msm=all {eb}'))
+        it.append(PAIR(f'name=mvd_e kind=hld duty={d} hsm=cnt.112 msm=rest {eb}'))
+    it.append(PAIR(f'name=mvd_e kind=none cl=2 hsm=all msm=none {eb}'))
+    it.append(PAIR(f'name=mvd_e kind=none hsm=all msm=none {eb}'))
+    it.append(PAIR(f'name=mvd_e kind=none hsm=cnt.112 msm=none {eb}'))
+    fb = 'T=1000 reset_s=2 ring_us=20 bin_us=50'   # F: start dip at 50 us resolution, MMA on one die vs the same count on both
+    for h in ('X', 'cntX.70', 'cnt.70', 'all'): it.append(PAIR(f'name=mvd_f kind=none hsm={h} msm=none {fb}'))
+    for k in ('kind=tld src=near', 'kind=ldg ws=l2 l2mb=8 src=near'): it.append(PAIR(f'name=mvd_f {k} hsm=cnt.112 msm=rest {fb}'))
+    return ['mode=repl name=mvd_repl'] + rounds(it, 2, seed)
+
+
 SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l3, 50),
         'rul': (rul, 70), 'wa': (wa, 80), 'wb': (wb, 90), 'e1s': (e1s, 100),
         'g0': (g0, 110), 'k': (k, 120), 't2': (t2, 140), 's3': (s3, 150), 'q4': (q4, 160), 'sm': (sm, 180), 'qs': (qs, 190),
@@ -739,7 +784,7 @@ SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l
         'bxmp_ridge_smoke': (bxmp_ridge_smoke, 775), 'bxmp_ridge': (bxmp_ridge, 780), 'below_ridgeref': (below_ridgeref, 790),
         'bxmp_rrza': (bxmp_rrza, 800), 'below_rrza': (below_rrza, 800), 'bxmp_rrzb': (bxmp_rrzb, 800), 'below_rrzb': (below_rrzb, 800),
         'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880),
-        'mv_smoke': (mv_smoke, 900), 'mvc': (mvc, 910), 'mve': (mve, 920), 'mvb': (mvb, 930), 'bmvref': (bmvref, 940)}
+        'mv_smoke': (mv_smoke, 900), 'mvc': (mvc, 910), 'mve': (mve, 920), 'mvb': (mvb, 930), 'bmvref': (bmvref, 940), 'mvd_smoke': (mvd_smoke, 950), 'mvd': (mvd, 960)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)
