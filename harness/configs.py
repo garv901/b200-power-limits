@@ -1,4 +1,4 @@
-"""Config sets for build/burst (build/schedule for the q* sets, build/ridge/ridge for the ridge_* sets): python3 harness/configs.py -> cfg/<set>_r<rank>.txt (one file per GPU: rank 0..7 for the dom*, cd*, qo, qk, qcs, qn and rep sets, else 0..3).
+"""Config sets for build/burst (build/schedule for the q* sets, build/ridge/ridge for the ridge_* sets): python3 harness/configs.py -> cfg/<set>_r<rank>.txt (one file per GPU: rank 0..7 for the dom*, cd*, qo, qk, qcs, qn, qg* and rep sets, else 0..3).
 
 Each line is one launch (key=val). The burst kernel idles reset_s = 2 s before each launch and drops the row if NVML 0x4 is set.
 The ridge_* sets are different: build/ridge/ridge idles pre_idle_ms = 300 ms before each launch and keeps all rows
@@ -227,6 +227,105 @@ def qcs(seed):   # smoke + calibration: light kinds alone (trial quotas), pool c
           PAIR(f'name=qcs arm=S112-P hr=none {QK_POOL["P"]} nh=112 pat=Hp,Pp patb=Pp,Hp'),
           PAIR(f'name=qcs arm=Ap-F hr=none {QK_POOL["F"]} pat=Hp,Fp')]
     return rounds(it, 1, seed)
+
+# GEMV as the light work in the schedule tests (build/schedule kinds Yq/Zq/Yp/Zp, results/schedule_gemv.md).
+# Y = 8 GB W in HBM (memory-bound), Z = 32 MB W in L2 (clock-bound); both TMA-fed as burst.cu kinds Y/Z. Quotas in MB of W per SM.
+# Y100 / Z100 = ~100 ms per SM on a rested GPU. qgs (job 25762) ran with the trial values 4800 / 8500 (from the burst.cu rates);
+# Yq4800 took 99.6 ms; Zq8500 took 114.2 ms after the quota fix (test row, board C3), so Z100 = 7440.
+Y100T, Z100T = 4800.0, 8500.0   # trial values: qgs only (keeps its cfg as it ran)
+Y100, Z100 = 4800.0, 7440.0
+def _gp(y=0, z=0): return f'pool=0:0:0:0:{y}:{z}'
+def qgs(seed):   # smoke + calibration (1 GPU pair): GEMV alone (rates), GEMV rate vs SM count (pool on n SMs, the rest idle), pool checks
+    it = [f'name=qgs arm=Y1 hr=none pat=Yq{Y100T} data=urand', f'name=qgs arm=Z1 hr=none pat=Zq{Z100T} data=urand',
+          f'name=qgs arm=Y3 hr=none pat=Yq{Y100T / 3:.1f},Yq{Y100T / 3:.1f},Yq{Y100T / 3:.1f} data=urand',
+          f'name=qgs arm=Yp hr=none {_gp(y=Y100T * 148)} pat=Yp data=urand', f'name=qgs arm=Zp hr=none {_gp(z=Z100T * 148)} pat=Zp data=urand']
+    for n in (16, 24, 36, 52, 64, 96):
+        it += [f'name=qgs arm=Yn{n} hr=none {_gp(y=Y100T * 148)} nh={n} pat=Yp patb=G0.001 data=urand',
+               f'name=qgs arm=Zn{n} hr=none {_gp(z=Z100T * 148)} nh={n} pat=Zp patb=G0.001 data=urand']
+    it += [PAIR(f'name=qgs arm=Ap-Y hr=none pool={HQ * 148 // 6}:0:0:0:{Y100T * 148 / 2}:0 pat=Hp,Yp'),
+           PAIR(f'name=qgs arm=S112-Z hr=none pool={HQ * 148 // 6}:0:0:0:0:{Z100T * 148 / 2} nh=112 pat=Hp,Zp patb=Zp,Hp'),
+           PAIR(f'name=qgs arm=O1-HYZ hr=none pat=Hq{HQ // 6},Yq{Y100T},Zq{Z100T}')]
+    return rounds(it, 2, seed)
+# Reuse sweep (plans/gemv_reuse_sweep.md): Y kinds with rk=<k> rw=<MB> read W as windows of rw MB, each window rk times, then
+# the next one (k = 1 is a stream like Y, large k is L2-resident like Z). Pools in MB of W used (k passes count k times).
+# qrs: smoke + calibration on a rested GPU: rate vs k (148 SMs), window size at k = 64 (where it stops fitting in L2),
+#   rate vs SM count for k = 1, 4, 16, a quota-mode check, and one MMA split row per data kind to exercise the path.
+def qrs(seed):
+    P = _gp(y=Y100 * 148)
+    it = [f'name=qrs arm=Yp hr=none {P} pat=Yp data=urand', f'name=qrs arm=Zp hr=none {_gp(z=Z100 * 148)} pat=Zp data=urand']
+    it += [f'name=qrs arm=R{k} hr=none {P} rk={k} rw=32 pat=Yp data=urand' for k in (1, 2, 4, 8, 16, 64)]
+    it += [f'name=qrs arm=R64w{w} hr=none {P} rk=64 rw={w} pat=Yp data=urand' for w in (8, 16, 64, 96, 128, 192)]
+    it += [f'name=qrs arm=R{k}n{n} hr=none {P} rk={k} rw=32 nh={n} pat=Yp patb=G0.001 data=urand' for k in (1, 4, 16) for n in (52, 84)]
+    it += [f'name=qrs arm=Rq{k} hr=none rk={k} rw=32 pat=Yq{Y100} data=urand' for k in (4, 16)]
+    it += [PAIR(f'name=qrs arm=S96-R16 hr=none pool={HQ * 148 // 6}:0:0:0:{Y100 * 148 / 2}:0 rk=16 rw=32 nh=96 pat=Hp,Yp patb=Yp,Hp')]
+    return rounds(it, 2, seed)
+# qrk: SM split with a reuse-k GEMV co-runner, as qgk (Ap-Rk sequential, S64/S96 split, shared pools of ~300 ms of Rk on 148 rested SMs).
+#   R100[k] = MB per SM for ~100 ms, scaled from Y100 by the qrs rate (job 25987: k = 1 7.55, 2 10.92, 4 11.44, 8 11.55, 16 11.61, 64 11.65 TB/s; 3 interpolated).
+#   End points in the same job: plain Yp and Zp (Ap, S96), as qgk.
+# qrt: time-chunking with Rk (quota mode, each CTA its slice of each window), as qgt: A (all MMA, then all Rk) and B10 (60 x 10 ms MMA, Rk between).
+# Predictions (reference only, written before the run): the cap part goes from about -8 % (k = 1) to about +6 % (k = 64); it crosses zero
+#   later than the rate does (k > 2), because HBM traffic (power) falls only as 1/k.
+QR_RATE = {1: 7.55, 2: 10.92, 3: 11.25, 4: 11.44, 8: 11.55, 16: 11.61, 64: 11.65}
+R100 = {k: Y100 * v / 7.55 for k, v in QR_RATE.items()}
+def qrk(seed):
+    it = []
+    for k in (1, 2, 3, 4, 8, 16, 64):
+        pl = f'pool={HQ * 148}:0:0:0:{3 * R100[k] * 148:.0f}:0 rk={k} rw=32'
+        it.append(PAIR(f'name=qrk arm=Ap-R{k} X=R{k} hr=none {pl} pat=Hp,Yp'))
+        for n in (64, 96): it.append(PAIR(f'name=qrk arm=S{n}-R{k} X=R{k} hr=none {pl} nh={n} pat=Hp,Yp patb=Yp,Hp'))
+    for x, pl in QGK_POOL.items():
+        it.append(PAIR(f'name=qrk arm=Ap-{x} X={x} hr=none {pl} pat=Hp,{x}p'))
+        it.append(PAIR(f'name=qrk arm=S96-{x} X={x} hr=none {pl} nh=96 pat=Hp,{x}p patb={x}p,Hp'))
+    return rounds(it, 5, seed)
+def qrt(seed):
+    it = []
+    for k in (1, 4, 16):
+        q = 3 * R100[k]
+        it.append(PAIR(f'name=qrt arm=A-R{k} X=R{k} hr=none rk={k} rw=32 pat=Hq{HQ},Yq{q:.1f}'))
+        it.append(PAIR(f'name=qrt arm=B10-R{k} X=R{k} hr=none rk={k} rw=32 pat=60xHq{HQ // 60}:Yq{q / 60:.2f}'))
+    return rounds(it, 5, seed)
+# qgo (E1): order after a burst, as qo. HYZ = HBM GEMV in the slow ~100 ms after the burst, L2 GEMV after it; HZY = the other order.
+#   O1 = one ~500 ms burst, O4 = four ~100 ms bursts. HGZ = 100 ms idle in the slot, then Z (Z after a recovered clock).
+# qgy (E2): how much Y goes into the slot. Each of 4 cycles: H (~100 ms), Y for a ms, Z100, Y for 200 - a ms (Y work per cycle fixed).
+#   a = 0 is HZY with 200 ms of Y, a = 200 is HYZ.
+# qgk (E3): SM split with a GEMV co-runner, as qk/qn: Ap-X sequential, S<n>-X split, shared pools (~300 ms of X on 148 rested SMs).
+#   F controls (Ap-F, S96-F) replicate qn in the same job.
+# qgt (E4): restart cost of the TMA GEMV (qd shape: 15 Y chunks with nothing / idle / MMA between) and time-chunking (qt shape: A, B10, B20).
+# Predictions (reference only, written before the run): E1 HYZ beats HZY by more than qo did, unless Y's hold on the cap moves the loss
+#   onto Z. E3 Y acts like copy (negative cap part), Z like FFMA (positive cap part). E4 the TMA GEMV has no copy-like restart cost.
+def qgo(seed):
+    Ys, Zs = f'Yq{Y100}', f'Zq{Z100}'
+    arms = {'O1-HYZ': _cyc(1, HQ * 5 // 6, Ys, Zs), 'O1-HZY': _cyc(1, HQ * 5 // 6, Zs, Ys),
+            'O4-HYZ': _cyc(4, HQ // 6, Ys, Zs), 'O4-HZY': _cyc(4, HQ // 6, Zs, Ys), 'O4-HGZ': _cyc(4, HQ // 6, 'G100', Zs)}
+    return rounds([PAIR(f'name=qgo arm={a} hr=none pat={p}') for a, p in arms.items()], 5, seed)
+def qgy(seed):
+    def cyc(a):
+        y0, y1 = Y100 * a / 100, Y100 * (200 - a) / 100
+        return ','.join(f'Hq{HQ // 6},' + ','.join(t for t in ((f'Yq{y0:.1f}' if a else ''), f'Zq{Z100}', (f'Yq{y1:.1f}' if a < 200 else '')) if t) for _ in range(4))
+    return rounds([PAIR(f'name=qgy arm=Y{a} hr=none pat={cyc(a)}') for a in (0, 25, 50, 100, 200)], 5, seed)
+QGK_POOL = {'Y': f'pool={HQ * 148}:0:0:0:{3 * Y100 * 148}:0', 'Z': f'pool={HQ * 148}:0:0:0:0:{3 * Z100 * 148}'}
+def qgk(seed):
+    it = []
+    for x, pl in QGK_POOL.items():
+        it.append(PAIR(f'name=qgk arm=Ap-{x} X={x} hr=none {pl} pat=Hp,{x}p'))
+        for n in (64, 80, 96, 112, 128): it.append(PAIR(f'name=qgk arm=S{n}-{x} X={x} hr=none {pl} nh={n} pat=Hp,{x}p patb={x}p,Hp'))
+    it.append(PAIR(f'name=qgk arm=Ap-F X=F hr=none {QK_POOL["F"]} pat=Hp,Fp'))
+    it.append(PAIR(f'name=qgk arm=S96-F X=F hr=none {QK_POOL["F"]} nh=96 pat=Hp,Fp patb=Fp,Hp'))
+    return rounds(it, 5, seed)
+def qgt(seed):
+    y = f'{2 * Y100 / 15:.2f}'
+    arms = {'Y1': f'pat=Yq{2 * Y100}', 'YG0': f'pat=15xYq{y}:G0.001', 'YG1': f'pat=15xYq{y}:G1', 'YG5': f'pat=15xYq{y}:G5', 'YG20': f'pat=15xYq{y}:G20',
+            'YH5': f'pat=15xYq{y}:Hq{HQ // 120}', 'YH20': f'pat=15xYq{y}:Hq{HQ // 30}'}
+    for x, q in (('Y', 3 * Y100), ('Z', 3 * Z100)):
+        arms[f'A-{x}'] = f'X={x} pat=Hq{HQ},{x}q{q}'
+        arms[f'B10-{x}'] = f'X={x} pat=60xHq{HQ // 60}:{x}q{q / 60:.2f}'
+        arms[f'B20-{x}'] = f'X={x} pat=30xHq{HQ // 30}:{x}q{q / 30:.2f}'
+    return rounds([PAIR(f'name=qgt arm={a} hr=none {p}') for a, p in arms.items()], 5, seed)
+# A/B of the MMA loop (new build/schedule against build/schedule_main = main before the GEMV kinds): the same rows in both sets.
+def _qgab(): return [PAIR(f'name=qgab arm=Hq hr=none pat=Hq{HQ // 2}'), PAIR(f'name=qgab arm=Ap-F hr=none {QK_POOL["F"]} pat=Hp,Fp'),
+                     PAIR(f'name=qgab arm=S112-F hr=none {QK_POOL["F"]} nh=112 pat=Hp,Fp patb=Fp,Hp')]
+def qgabA(seed): return rounds(_qgab(), 4, seed)
+def qgabB(seed): return rounds(_qgab(), 4, seed)
 
 # Smoke (1 GPU, one round): new light kinds rested (ceilings), hr=none, nomerge windows; schedule-kernel quota phases (small).
 def sm(seed):
@@ -669,11 +768,14 @@ SETS = {'p1': (p1, 10), 'p2': (p2, 20), 'p3': (p3, 30), 'l1': (l1, 40), 'l3': (l
         'bxmp_smoke': (bxmp_smoke, 750), 'bxmp': (bxmp, 760), 'bxmp_ref': (bxmp_ref, 770),
         'bxmp_ridge_smoke': (bxmp_ridge_smoke, 775), 'bxmp_ridge': (bxmp_ridge, 780), 'below_ridgeref': (below_ridgeref, 790),
         'bxmp_rrza': (bxmp_rrza, 800), 'below_rrza': (below_rrza, 800), 'bxmp_rrzb': (bxmp_rrzb, 800), 'below_rrzb': (below_rrzb, 800),
-        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880)}
+        'ridge_one_a': (ridge_one_a, 810), 'ridge_one_b': (ridge_one_b, 810), 'bxmp_one_a': (bxmp_one_a, 820), 'bxmp_one_b': (bxmp_one_b, 820), 'rep': (rep, 830), 'gv_smoke': (gv_smoke, 840), 'gv2_smoke': (gv2_smoke, 850), 'gv10': (gv10, 860), 'gv10v': (gv10v, 870), 'gv10u': (gv10u, 880),
+        'qgs': (qgs, 900), 'qgabA': (qgabA, 910), 'qgabB': (qgabB, 910),
+        'qgo': (qgo, 920), 'qgy': (qgy, 930), 'qgk': (qgk, 940), 'qgt': (qgt, 950),
+        'qrs': (qrs, 960), 'qrk': (qrk, 970), 'qrt': (qrt, 980)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)
     for name, (fn, s0) in SETS.items():
-        for r in range(8 if name.startswith(('dom', 'cd', 'qo', 'qk', 'qcs', 'qn', 'rep')) else 4):
+        for r in range(8 if name.startswith(('dom', 'cd', 'qo', 'qk', 'qcs', 'qn', 'rep', 'qg', 'qr')) else 4):
             open(f'{D}/{name}_r{r}.txt', 'w').write('\n'.join(fn(s0 + r)) + '\n')
         print(f'{name:11s} {sum(1 for _ in open(f"{D}/{name}_r0.txt")):4d} launches per GPU')

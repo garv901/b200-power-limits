@@ -5,8 +5,9 @@ The study finds when the GPU decreases its SM clock during heavy work.
 It also measures the decrease in speed for each limit, and how long the decrease stays after the heavy work stops.
 All work is synthetic. The kernels record the SM clock inside the kernel at 0.1 ms intervals.
 
-Each number in the blog comes from a script in `analysis/`. Most scripts have a result file in `results/` with the same name.
-`results/blog_figs.md` gives the numbers that the blog takes from its figures.
+Each number in the blog and in the doc ("The Missing Term in Speed of Light: Power Capping on Modern GPUs") comes from a script in `analysis/`.
+Most scripts have a result file in `results/` with the same name.
+`results/blog_figs.md` gives the numbers that the earlier blog takes from its figures. `results/doc_figs.md` maps each number of the doc to its script.
 
 ## Layout
 
@@ -14,7 +15,7 @@ Each number in the blog comes from a script in `analysis/`. Most scripts have a 
 |---|---|
 | `kernel/README.md` | How each kernel makes its load, where the clock probe is, and how we get the numbers. |
 | `kernel/burst.cu` | The burst kernel. It plays a schedule of timed phases. Warp 0 issues MMA, warp 1 records the clock, warps 2-7 do light work. |
-| `kernel/schedule.cu` | The schedule kernel. A phase ends when the SM completes a fixed quantity of work, so two schedules of the same work can be compared. |
+| `kernel/schedule.cu` | The schedule kernel. A phase ends when the SM completes a fixed quantity of work, so two schedules of the same work can be compared. Light work: copy, FFMA, pointer chase, and the HBM and L2 GEMV. |
 | `kernel/clock_domains.cu` | The clock-domain test. It runs MMA on one SM and records the clock of each SM. |
 | `kernel/common.cuh` | Host code for the burst and schedule kernels: NVML sampler, device setup, clock-domain map, config parser. |
 | `kernel/ridge/` | The ridge-point kernel (`ridge.cu`) and its study copies for the work below the ridge. |
@@ -23,7 +24,7 @@ Each number in the blog comes from a script in `analysis/`. Most scripts have a 
 | `harness/nvml.py` | An NVML dump and an instant-power sampler. |
 | `analysis/` | One script for each experiment. `lmdata.py` holds the data loader and the job number of each set. |
 | `results/` | The output of each script on the study data, with the question, the control and the result. |
-| `plans/` | The plan of the cross-domain test, written before the run. |
+| `plans/` | The plans of the cross-domain test and the GEMV reuse sweep, written before the runs. |
 
 ## Build and run
 
@@ -71,10 +72,14 @@ Each number in the blog comes from a script in `analysis/`. Most scripts have a 
    | `schedule_fixed_quota.py` | q4 |
    | `schedule_shared_pools.py` | qd, qt |
    | `schedule_light_corunner.py` | qo, qk, qn |
+   | `schedule_gemv.py` | qgs, qgabA, qgabB, qgo, qgy, qgk, qgt |
+   | `schedule_reuse.py` | qrs, qrk, qrt |
    | `clock_domains.py` | dom2 (`JOB_DOM`) |
    | `cross_domain_throttle.py` | cdx |
    | `ridge*.py` | the ridge and below-ridge sets (see `results/ridge_one.md` and `results/ridge_below.md`) |
    | `blog_figs.py` | t2, s3, l1, wa, q4, qt, ridge_one_a/b, bxmp_one_a/b |
+   | `doc_figs.py` | t2, l1, wa, gv2_smoke, gv10, gv10u (and the table of `results/mma_per_cycle_by_sm_count.md`) |
+   | `doc_figs_colocation.py` | qgk (and the tables of `results/schedule_gemv.md`) |
    | `gemv_after_burst.py` | gv2_smoke, gv10, gv10u, gv10v |
    | `gemv_smoke.py` | gv_smoke or gv2_smoke (`JOB_GV`, `GV_SET`), and the A/B files `abA*`, `abB*` of the same job |
 
@@ -113,11 +118,14 @@ Before each launch of the burst kernel, the GPU is idle for 2 s. If 0x4 is set b
 | `schedule_fixed_quota.py` | 6 | Schedules with fixed work per SM: idle gaps and copy between MMA chunks. |
 | `schedule_shared_pools.py` | 6 | Schedules with shared work pools and SM splits, with copy as the light work. |
 | `schedule_light_corunner.py` | 6 | The order of light work after a burst, and SM splits with an FFMA or pointer-chase co-runner. |
+| `schedule_gemv.py` | 6 | GEMV as the light work (Y: 8 GB W in HBM, Z: 32 MB W in L2): order after a burst, SM splits next to MMA, time-chunking, and the A/B check of the MMA loop (`results/schedule_gemv.md`). |
+| `schedule_reuse.py` | 6 | SM splits and chunking with a GEMV that reads each 32 MB window k times, from the HBM GEMV (k = 1) to the L2 GEMV (`results/schedule_reuse.md`, plan `plans/gemv_reuse_sweep.md`). |
 | `probe_overhead.py`, `probe_modes.py` | - | The effect of the clock-probe warp on the results. |
 | `replication_*.md` (results only) | 1, 2 | Reruns of the SM-count and after-burst sets on more boards. |
 | `duty_cycle.py` | - | The cost of the same 10 % duty cycle at four burst lengths. |
 | `hbm_clock.py` | - | The HBM clock under the cap. It does not change. |
 | `blog_figs.py` | all | The figures of the blog (`results/fig/blog/`) and the numbers that the blog takes from them (`results/blog_figs.md`). |
+| `doc_figs.py`, `doc_figs_colocation.py` | 1, 2, 6 | The figures of the doc (`results/fig/doc/`) and a map of each doc number to its script (`results/doc_figs.md`). |
 | `smoke_check.py`, `qz_check.py` | - | Smoke checks of new kernel features before a full job. |
 
 ## Clock domains (question 5)

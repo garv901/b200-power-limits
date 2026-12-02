@@ -2,7 +2,7 @@ NVCC ?= /usr/local/cuda/bin/nvcc
 ARCH ?= -gencode arch=compute_100a,code=sm_100a
 LIBS = -L/usr/local/cuda/targets/x86_64-linux/lib/stubs -lnvidia-ml -lcuda
 
-all: build/burst build/schedule build/clock_domains build/ridge/ridge below
+all: build/burst build/schedule build/schedule_ref build/clock_domains build/ridge/ridge below
 
 build/burst: kernel/burst.cu kernel/common.cuh kernel/ptx.cuh
 	@mkdir -p build
@@ -26,6 +26,13 @@ BELOW = producer_variants ring_size tile_timestamps tma_box producer_threads
 $(addprefix build/ridge/,$(BELOW)): build/ridge/%: kernel/ridge/%.cu kernel/ridge/host.cuh kernel/ptx.cuh
 	@mkdir -p build/ridge
 	$(NVCC) -Ikernel/ridge $(ARCH) -O3 -std=c++17 -lineinfo -o $@ $< $(LIBS)
+
+# results/schedule_gemv.md, sets qgabA/qgabB: the A/B reference is kernel/schedule.cu before the GEMV kinds (commit SCHED_REF).
+SCHED_REF ?= 7531f2e
+build/schedule_ref: kernel/common.cuh kernel/ptx.cuh
+	@mkdir -p build
+	git show $(SCHED_REF):kernel/schedule.cu > build/schedule_ref.cu
+	$(NVCC) -Ikernel $(ARCH) -O3 -std=c++17 -lineinfo -o $@ build/schedule_ref.cu $(LIBS)
 
 ridge: build/ridge/ridge
 below: $(addprefix build/ridge/,$(BELOW))

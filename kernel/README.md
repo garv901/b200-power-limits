@@ -104,8 +104,14 @@ This kernel is for question 6 (`results/schedule_*.md`). It has the same MMA loo
 
 - A phase ends when the SM completes its work quota, not at a time edge. Thus two schedules of the same work can be compared by total time and energy.
 - Each SM goes through the phase list on its own. The output row gives the time of the last SM, the energy, and for each phase the median time, the work and the median clock.
-- Phase tokens: `Hq<batches>` (MMA), `Cq<MB>` (copy), `Fq<units>` (FFMA), `Pq<hops>` (pointer chase), `G<ms>` (idle).
-- `Hp`, `Cp`, `Fp` and `Pp` take work from a shared pool (`pool=`) until the pool is empty.
+- Phase tokens: `Hq<batches>` (MMA), `Cq<MB>` (copy), `Fq<units>` (FFMA), `Pq<hops>` (pointer chase), `Yq<MB>` / `Zq<MB>` (GEMV, MB of W per SM), `G<ms>` (idle).
+- `Hp`, `Cp`, `Fp`, `Pp`, `Yp` and `Zp` take work from a shared pool (`pool=<H>:<C MB>:<F>:<P>:<Y MB>:<Z MB>`) until the pool is empty.
+- Reuse (`rk=<k> rw=<MB>`, Y kinds only): W is read as windows of `rw` MB (default 32), each window `rk` times, then the next window. k = 1 is a stream like Y, large k is L2-resident like Z. Without `rk`, Y is unchanged. In quota mode each CTA reads its own slice of each window, and its position goes on across phases. The producer computes the window address once per grab (pool) or in 32 bits (quota): 64-bit divisions for each tile limited the rate to about 57 GB/s per SM. Results: results/schedule_reuse.md.
+- Y and Z are the TMA-fed GEMV of `burst.cu` (Y: 8 GB W in HBM, Z: 32 MB W in L2), in a function that is not inlined, so the MMA loop code
+  does not change (SASS diff against main: same instructions; A/B in `results/schedule_gemv.md`). With a quota, CTA b reads its own 1/148 of W
+  and each producer issues half of the tiles. With a pool, the producers take runs of 16 tiles (256 KB) from a global counter.
+  One SM reads at most about 79 GB/s of W (ring and FMA limit). Thus Y is memory-bound only on about 96 SMs or more, and Z reads about
+  11.5-11.8 TB/s on 148 SMs (burst.cu Z: 12.3-12.6 TB/s).
 - With `nh=<n>` and `patb=`, blocks 0 to n-1 run `pat` and the other blocks run `patb`. This gives an SM split at the exact count n.
 - The pooled copy (each warp copies its own block) is about 30 % slower than the copy of the quota phases. Compare each schedule only with the sequential schedule of the same test.
 
