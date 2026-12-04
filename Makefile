@@ -43,4 +43,16 @@ cfg:
 clean:
 	rm -rf build
 
-.PHONY: all cfg clean ridge below
+# MI300X port (amd/README.md): make amd && make amd-cfg
+HIPCC ?= hipcc
+AMD_ARCH ?= --offload-arch=gfx942
+build/amd/burst: amd/kernel/burst.hip amd/kernel/common_amd.h
+	@mkdir -p build/amd
+	$(HIPCC) $(AMD_ARCH) -O3 -std=c++17 -Iamd/kernel -o $@ amd/kernel/burst.hip
+
+amd: build/amd/burst
+
+amd-cfg:
+	python3 amd/harness/configs_amd.py
+
+.PHONY: all cfg clean ridge below amd amd-cfg

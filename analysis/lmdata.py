@@ -19,6 +19,7 @@ JOBS.update(cdx='24792', cds='24789')   # cross-domain throttle (results/cross_d
 JOBS.update(k='24633', g0='24634', t2='24635', s3='24636', q4='24634')   # ablations (wa / wb reruns: JOB_WA=24633 JOB_WB=24634)
 JOBS.update(qd='24672', qt='24672')   # schedule kernel with shared pools (results/schedule_shared_pools.md)
 JOBS.update(qo='24802', qk='24802', qcs='24801', qn='24803')   # schedule kernel, light co-runner (results/schedule_light_corunner.md)
+JOBS.update(amd_smoke='582155', amd_p1='582173', amd_l1='582173', amd_l3='582173', amd_gv='582173')   # MI300X port, one GPU (amd/README.md; 582174-582176: two more GPUs)
 JOBS.update(hm='24857', rep='25297')   # HBM clock under the cap (results/hbm_clock.md)
 JOBS.update(gv2_smoke='25723', gv10='25717,25718', gv10u='25736', gv10v='25734')   # GEMV on cayenne (results/gemv_after_burst.md); job lists: comma-separated
 JOBS.update({'qgs': '25762', 'qgabA': '25766', 'qgabB': '25766', 'qgo': '25766', 'qgy': '25766', 'qgk': '25766', 'qgt': '25766'})   # GEMV schedule tests (results/schedule_gemv.md)
@@ -53,7 +54,7 @@ def load(kind, jb=None):
         for l in open(f):
             r = json.loads(l)
             if not r['reset_ok']: continue
-            r['gpu'] = r['bus'][5:7]; r['rank'] = rk
+            r['gpu'] = r.get('gpu_id', r['bus'][5:7]); r['rank'] = rk   # gpu_id: MI300X rows (host:uuid; every node has one GPU on the same bus)
             r['cfg'] = dict(t.split('=', 1) for t in cfg[r['idx']])
             r['tr'] = np.fromfile(_trace(r['trace'], jb), dtype=np.float32).reshape(9, 2, r['nbin'])
             r['t'] = (np.arange(r['nbin']) + 0.5) * r['bin_us'] * 1e-3
@@ -87,7 +88,7 @@ def burst_event(r, i=None):
         if len(seg) == k and np.all(seg < 0.99 * plat) and r['t'][j + k - 1] < b: ton = r['t'][j] - a; break
     return dict(first=wmed(r, a, a + 1), plat=plat, late=wmed(r, b - min(10, (b - a) / 4), b), ton=ton,
                 f4on=flag4(r, a, b + 1000) - a, f4off=flag4(r, a, b + 1000, last=True) - b,
-                tf=r['ph_batches'][i] * FL_B / ((b - a) * 1e-3) * 1e-12, a=a, b=b)
+                tf=r['ph_batches'][i] * r.get('fl_b', FL_B) / ((b - a) * 1e-3) * 1e-12, a=a, b=b)   # fl_b: FLOP per batch of the MI300X kernel
 
 
 # ---- aggregation
