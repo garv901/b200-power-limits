@@ -17,7 +17,7 @@ The clock-domain test (`clock_domains.cu`, phase 2) is not ported yet.
 | `results/amd/schedule_corunner.md` | amd_qk (calibration amd_qs) | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
 | `results/amd/schedule_order_chunking.md` | amd_qc | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
 
-The result files use one GPU each: job 582173 for phase 1 and job 589175 for phase 3 (AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the phase-1 configs on two more GPUs.
+The result files use job 582173 (one GPU) for phase 1 and jobs 589175 and 596051-596053 for phase 3 (two GPUs; AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the phase-1 configs on two more GPUs.
 
 Main differences to B200:
 

@@ -1,5 +1,6 @@
 """Tables of the MI300X schedule sets (build/amd/schedule): amd_qk (CU split with a light co-runner) and amd_qc (order, time chunking).
-Gain of an arm = time of the reference arm / time of the arm - 1 (positive = faster), per data kind, cells median [min, max] over rounds.
+Gain of an arm = time of the reference arm / time of the arm - 1 (positive = faster), per data kind, cells median [min, max] over all rounds of all jobs.
+Per GPU = median over that GPU's rounds (GPUs sorted by id); claim = the per-GPU cap parts have the same sign and are all beyond 1 %.
 Cap-attributable part = (1 + urand gain) / (1 + zero gain) - 1 (as results/schedule_*.md on B200).
 Run: cd analysis && LM_DATA=../data JOB_AMD_QK=<job>[,<job>] JOB_AMD_QC=<job>[,...] python ../amd/analysis/schedule_amd.py [qk] [qc]"""
 import os, sys, json, glob, collections
@@ -10,7 +11,7 @@ def load(name, jobs):
     R = []
     for j in jobs.split(','):
         for f in sorted(glob.glob(os.path.join(os.environ.get('LM_DATA', '../data'), f'amd_{name}_{j}_r*.jsonl'))):
-            R += [json.loads(l) for l in open(f) if l.strip()]
+            R += [dict(json.loads(l), _src=os.path.basename(f)) for l in open(f) if l.strip()]
     return R
 
 
@@ -26,9 +27,9 @@ def health(R):
     print(f'{len(R)} rows, GPUs {sorted({r["gpu_id"] for r in R})}; bad rows (reset / placement / unfinished): {len(bad)}; pools left non-empty: {len(short)}')
 
 
-def by_round(R):   # (arm, data) -> {(gpu, round): row}
+def by_round(R):   # (arm, data) -> {(gpu, file, round): row}; one GPU can appear in several jobs
     T = collections.defaultdict(dict)
-    for r in R: T[(r['arm'], r['data'])][(r['gpu_id'], r['round'])] = r
+    for r in R: T[(r['arm'], r['data'])][(r['gpu_id'], r['_src'], r['round'])] = r
     return T
 
 
@@ -38,16 +39,22 @@ def gains(T, arm, ref, data):   # per (gpu, round) gain of arm against ref
 
 
 def table(T, rows):   # rows: [(label, arm, ref)]
-    print('| arm | vs | urand ms | zero ms | urand gain | zero gain | cap-attributable | urand J | zero J |')
-    print('|---|---|---|---|---|---|---|---|---|')
+    print('| arm | vs | urand ms | zero ms | urand gain | zero gain | cap-attributable | cap part per GPU (median) | claim | urand J | zero J |')
+    print('|---|---|---|---|---|---|---|---|---|---|---|')
     for lab, arm, ref in rows:
         if (arm, 'urand') not in T: continue
         gu, gz = gains(T, arm, ref, 'urand'), gains(T, arm, ref, 'zero')
         cap = [(1 + gu[k]) / (1 + gz[k]) - 1 for k in gu if k in gz]
+        pg = collections.defaultdict(list)
+        for k in gu:
+            if k in gz: pg[k[0]].append((1 + gu[k]) / (1 + gz[k]) - 1)
+        pgm = [float(np.median(v)) for _, v in sorted(pg.items())]
+        claim = ('yes' if (all(v > 0.01 for v in pgm) or all(v < -0.01 for v in pgm)) else 'no') if pgm and arm != ref else '-'
+        pgs = ' / '.join(f'{v * 100:+.1f}' for v in pgm) + ' %' if pgm and arm != ref else '-'
         ms = lambda d: cell([r['total_ms'] for r in T[(arm, d)].values()])
         ej = lambda d: f'{np.median([r["energy_J"] for r in T[(arm, d)].values()]):.0f}'
         g = lambda x: cell(list(x.values()), True) if x and arm != ref else '-'
-        print(f'| {lab} | {ref if arm != ref else "-"} | {ms("urand")} | {ms("zero")} | {g(gu)} | {g(gz)} | {cell(cap, True) if cap and arm != ref else "-"} | {ej("urand")} | {ej("zero")} |')
+        print(f'| {lab} | {ref if arm != ref else "-"} | {ms("urand")} | {ms("zero")} | {g(gu)} | {g(gz)} | {cell(cap, True) if cap and arm != ref else "-"} | {pgs} | {claim} | {ej("urand")} | {ej("zero")} |')
 
 
 def groups(T, arms):   # per group: phase ends and clocks, share of the MFMA pool done by group 0 (urand)
