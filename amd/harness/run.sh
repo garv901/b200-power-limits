@@ -13,6 +13,7 @@ for s in "$@"; do
   cp "$c" "$out.cfg"
   echo "set $s start $(date +%T)"
   case "$s" in
+    amd_q*) BIN=./build/amd/schedule;;
     amd_*) BIN=./build/amd/burst;;
     *) echo "set $s has no MI300X binary"; exit 4;;
   esac
