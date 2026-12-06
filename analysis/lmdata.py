@@ -34,7 +34,8 @@ def _trace(path, jb):
 
 
 def files(kind, jb):
-    """The jsonl files of set <kind> and job <jb> in LM_DATA. Warns on stderr when there is none."""
+    """The jsonl files of set <kind> and job <jb> in LM_DATA (jb can be a comma-separated list of jobs). Warns on stderr when there is none."""
+    if ',' in str(jb): return [f for j in str(jb).split(',') for f in files(kind, j.strip())]
     fs = [f for d in DIRS for f in sorted(glob.glob(f'{d}/{kind}_{jb}_r*.jsonl'))]
     if not fs:
         print(f'warning: no {kind}_{jb}_r*.jsonl in LM_DATA={":".join(DIRS)} (set JOB_{kind.upper()}=<job id>)', file=sys.stderr)
@@ -42,7 +43,10 @@ def files(kind, jb):
 
 
 def load(kind, jb=None):
-    jb = jb or job(kind); rows = []
+    """The rows of set <kind>, job <jb> (default: job(kind), i.e. JOB_<KIND> or JOBS). A comma-separated list loads each job."""
+    jb = str(jb or job(kind))
+    if ',' in jb: return [r for j in jb.split(',') for r in load(kind, j.strip())]
+    rows = []
     for f in files(kind, jb):
         rk = int(f.rsplit('_r', 1)[1].split('.')[0])
         cf = f[:-6] + '.cfg'

@@ -119,6 +119,7 @@
   "seq_clock": 1548.0
  },
  "energy_l2": {
+  "boards": 7,
   "n_launches": {
    "S128-Z": 35,
    "S64-Z": 35,

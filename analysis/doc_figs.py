@@ -1,26 +1,30 @@
-"""The figures of the Google Doc "The Missing Term in Speed of Light: Power Capping on Modern GPUs" (below: the doc),
-sections 1-5, and the numbers that the doc takes from them. Section 6 (colocation): doc_figs_colocation.py.
-Output: results/fig/doc/ (figures, numbers_spike_gemv.json); the printed numbers are in results/doc_figs.md.
+"""The figures of the doc "The Missing Term in Speed of Light: Power Capping on Modern GPUs" (below: the doc), up to Observation 4,
+and the numbers that the doc takes from them. Case study (colocation): doc_figs_colocation.py. The figure of each doc figure: results/doc_figs.md.
+Output: results/fig/doc/ (figures, numbers_spike_gemv.json).
 
-fig0   the MMA spike kernel (pseudocode) and bf16 PFLOP/s by MMA spike length 20 / 50 / 100 / 500 ms, zero vs random data, vs the spec rate.
-       fig0_2_throughput.png = the same bars without the code (doc Figure 1).
-fig1   SM clock during a 100 ms burst: the two steps. fig1_1: the same with the 150 ms after the burst (doc Figure 2).
-fig2   SM clock during and after 20 / 50 / 100 ms bursts; arrows: spike lengths (top) and time to 95 % of the max clock (doc Figure 3).
-fig4   SM clock during a 500 ms burst by the number of SMs that run MMA. fig4_1: with the 500 ms after it (doc Figure 4).
+fig0   bf16 PFLOP/s by MMA spike length 20 / 50 / 100 / 500 ms, zero vs random data, against the data-sheet rate.
+       fig0_kernel: with the pseudocode. fig0_2: bars only. fig0_3: bars only, peak labelled "data-sheet peak" (doc Figure 1).
+fig1   SM clock during a 100 ms spike: the two steps. fig1_2: with the 150 ms after it.
+       fig1_3: the same, with the big step at its measured median time (doc Figure 2).
+fig2   SM clock during and after 20 / 50 / 100 ms spikes; time to 95 % of the max clock. fig2_1 (default), fig2_3 (panels),
+       fig2_4 (strips), fig2_5 (strips with a label on each curve, doc Figure 3).
+fig4   SM clock during a 500 ms spike by the number of SMs that run MMA. fig4_1: with the 500 ms after it (doc Figure 4).
 fig5   HBM GEMV for 1000 ms from idle: the TMA kernel (7.4 TB/s) vs the plain-load kernel (4.6 TB/s), SM clock.
-fig7   HBM GEMV after a 100 ms burst, zero vs random data: SM clock (left), GEMV throughput (right).
-fig8   the same for L2 GEMV.
+fig7, fig8  HBM / L2 GEMV after a 100 ms spike, zero vs random data: SM clock (left), GEMV throughput (right).
 fig9   SM clock after the MMA spike: zero-data MMA spike, HBM GEMV, L2 GEMV on one plot.
-fig10* the HBM and L2 GEMV after a burst relative to the zero-data run (fig10_3 overlay: doc Figure 5).
-sm_share  MMA throughput of n SMs against 148 SMs under the cap (doc section 4: "112 SMs deliver about 85 %"),
-          from the table in results/mma_per_cycle_by_sm_count.md (set k, job 24633).
+fig10* the HBM and L2 GEMV after a spike. fig10_3: clock and throughput relative to the zero-data run; fig10_4: also 50 ms of idle;
+       fig10_5: fig10_3 with marks and no right axis; fig10_6: SM clock (MHz) and GEMV throughput (TB/s) on two axes (doc Figure 5).
+sm_share  MMA throughput of n SMs against 148 SMs under the cap ("112 SMs deliver about 85 %"), from the cap-loss table of
+          results/mma_per_cycle_by_sm_count.md (set k). For your own data, write that table with mma_per_cycle_by_sm_count.py
+          and set MMA_PER_CYCLE_MD=<file>.
 
 "Max clock" in the recovery numbers is 1965 MHz (idle). "To 95 %" = the median clock stays at or above 0.95 x 1965 MHz;
 "to 1950" = it stays at or above 1950 MHz (the "back to max" of results/blog_figs.md).
-Data (LM_DATA must list both data dirs, see README.md): t2 (job 24635, 148 SMs), l1 + wa/w4 (jobs 24360, 24580: 500 ms bursts),
-gv2_smoke (25723), gv10 (25717, 25718), gv10u (25736).
-Run: cd analysis && LM_DATA=<dir>:<dir> python doc_figs.py   (Inter font if installed; else the matplotlib default)
-Every clock trace is the median over runs of the all-SM clock (0.1 ms bins); every rate is the median over runs."""
+Data: sets t2, l1, wa, gv2_smoke, gv10, gv10u. The jobs come from lmdata.JOBS; for your own jobs set JOB_<SET>
+(a comma-separated list pools several jobs). The original l1 and wa jobs are in a second data dir, so LM_DATA lists both.
+Run: cd analysis && LM_DATA=<dir>[:<dir>] python doc_figs.py   (Inter font if installed; else the matplotlib default)
+Every clock trace is the median over runs of the all-SM clock (0.1 ms bins); every rate is the median over runs.
+The script writes over the figures in results/fig/doc/. On your own data, copy the repository first or compare with git diff."""
 import os, re, sys, json, collections
 import numpy as np
 import matplotlib
@@ -28,7 +32,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lmdata import load, burst_event   # noqa
+from lmdata import load, job, burst_event   # noqa
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'results', 'fig', 'doc')
 os.makedirs(OUT, exist_ok=True)
@@ -84,9 +88,9 @@ def groups(rows, key=lambda r: (r['cfg']['name'], r['cfg']['X'], int(r['cfg']['B
 # ---------------- data
 T2 = [r for r in load('t2') if r['name'] == 't2a' and r['nA'] == SM]
 LONG = [r for r in load('l1') + load('wa') if r['name'] in ('l1', 'w4') and r['cfg'].get('pat') == 'G50,H500,G500']
-G2 = groups([r for r in load('gv2_smoke', '25723')])
-G10 = groups([r for j in ('25717', '25718') for r in load('gv10', j)])
-GU = groups([r for r in load('gv10u', '25736')])
+G2 = groups(load('gv2_smoke'))   # jobs: lmdata.JOBS or JOB_GV2_SMOKE / JOB_GV10 / JOB_GV10U (comma-separated lists are pooled)
+G10 = groups(load('gv10'))
+GU = groups(load('gv10u'))
 t2rows = lambda T, d='urand': [r for r in T2 if int(r['cfg']['T']) == T and r['data'] == d]
 
 
@@ -104,7 +108,7 @@ for T ms:             # T = 20, 50, 100 or 500
 # at the same time: record the SM clock every 50 us"""
 
 
-def fig0(with_code=True):   # with_code=False: bars only, for the post (the code is a snippet there)
+def fig0(with_code=True, name=None, peak_label=None):   # with_code=False: bars only, for the post. fig0_3: label 'data-sheet peak'
     peak = SM * FLOP_CYC * 1852e6 * 1e-12             # 2245 TFLOP/s: the spec dense bf16 rate
     Ts = [20, 50, 100, 500]
     rows = lambda T, d: t2rows(T, d) if T != 500 else [r for r in LONG if r['nA'] == SM and r['data'] == d]
@@ -124,14 +128,14 @@ def fig0(with_code=True):   # with_code=False: bars only, for the post (the code
     bx.bar(x - w / 2, [v / 1000 for v in val['zero']], w, color='#cfcfcf', label='zero data')
     bb = bx.bar(x + w / 2, [v / 1000 for v in val['urand']], w, color=BLUE, label='random data')
     bx.axhline(peak / 1000, color=INK2, lw=1, ls=(0, (4, 3)))
-    bx.text(len(Ts) - 0.5, peak / 1000 + 0.03, f'spec {peak / 1000:.2f}', color=INK2, ha='right', va='bottom', fontsize=9)
+    bx.text(len(Ts) - 0.5, peak / 1000 + 0.03, peak_label or f'spec {peak / 1000:.2f}', color=INK2, ha='right', va='bottom', fontsize=9)
     for i, v in enumerate(val['urand']):
         bx.text(x[i] + w / 2, v / 1000 - 0.05, f'{v / 1000:.2f}', ha='center', va='top', fontsize=9, color='white', fontweight='bold')
         bx.text(x[i] + w / 2, v / 1000 - 0.20, f'-{100 * (1 - v / peak):.0f}%', ha='center', va='top', fontsize=8.5, color='white')
     bx.set_xticks(x); bx.set_xticklabels([f'{T} ms' for T in Ts]); bx.set_xlabel('MMA spike length')
     bx.set_ylim(0, 2.6); bx.set_ylabel('bf16 PFLOP/s (mean over the MMA spike)')
     bx.legend(loc='lower left', fontsize=9, ncol=2, bbox_to_anchor=(0, 1.0))
-    p = os.path.join(OUT, 'fig0_kernel.png' if with_code else 'fig0_2_throughput.png')
+    p = os.path.join(OUT, name or ('fig0_kernel.png' if with_code else 'fig0_2_throughput.png'))
     fig.savefig(p, dpi=200); plt.close(fig); print(p)
 
 
@@ -172,6 +176,46 @@ def fig1(with_recovery=False):
     ax.set_xlim(-2, xmax + 1); ax.set_ylim(1480, 2060 if with_recovery else 2010)
     ax.set_xlabel('time since the MMA spike started (ms)'); ax.set_ylabel('SM clock (MHz)')
     save(fig, 'fig1_2_two_stages_recovery.png' if with_recovery else 'fig1_two_stages.png')   # fig1_1 = original
+
+
+def fig1_step():
+    """fig1_3: doc Figure 2 (fig1_2) with the big step measured, not drawn at a fixed 40 ms.
+    Step time per run: the first-step rule of limits_single_burst.steps (clock >= 20 MHz below its 10-40 ms level for 10 ms).
+    Line: median over runs. Band: 25th-75th percentile over runs."""
+    from limits_single_burst import steps
+    R = t2rows(100)
+    st = np.array([steps(r, PRE, PRE + 100)[0] for r in R])
+    med, q1, q3 = np.nanmedian(st), *np.nanpercentile(st, [25, 75])
+    t, z = med_rows(t2rows(100, 'zero')); _, u = med_rows(R)
+    m = (t >= -2) & (t <= 250)
+    plat = np.nanmedian(u[(t >= 2) & (t < 34)]); late = np.nanmedian(u[(t >= 90) & (t < 100)]); dip = np.nanmin(u[(t >= 0) & (t < 2)])
+    zlev = np.nanmedian(z[(t >= 2) & (t < 100)])
+    r95 = first_stay(t, u, 100, R95)
+    NUM['fig1_3'] = dict(runs=len(R), step_ms_per_run=sorted(np.round(st, 1).tolist()), step_median_ms=med, step_q25_ms=q1, step_q75_ms=q3,
+                         to_95pct_after_end_ms=r95)
+    fig, ax = plt.subplots(figsize=(10, 3.8))
+    ax.axvspan(0, 100, color='#000000', alpha=0.05, lw=0, zorder=0)
+    ax.axvline(med, ymax=0.86, color=INK2, lw=0.8, ls=(0, (1, 2)), zorder=1)
+    ax.plot(t[m], z[m], color=ZERO_C, lw=1.5, ls=(0, (4, 2)))
+    ax.plot(t[m], u[m], color=BLUE, lw=1.9)
+    ax.text(99, zlev - 8, 'zero data (no cap)', color=INK2, ha='right', va='top', fontsize=10)
+    ax.text(99, late - 12, 'random data', color=BLUE, ha='right', va='top', fontsize=10)
+    ax.annotate('', xy=(2, 1925), xytext=(med - 1, 1925), arrowprops=dict(arrowstyle='<->', color=INK2, lw=1))
+    ax.text((2 + med) / 2, 1932, f'first step down\n~{100 * (1 - plat / zlev):.0f} % below', ha='center', va='bottom', fontsize=9.5)
+    ax.annotate('', xy=(med + 1, 1925), xytext=(100, 1925), arrowprops=dict(arrowstyle='<->', color=INK2, lw=1))
+    ax.text((med + 100) / 2, 1932, f'second step down\n~{100 * (1 - late / zlev):.0f} % below by 100 ms', ha='center', va='bottom', fontsize=9.5)
+    ax.annotate('start dip', xy=(0.6, dip + 10), xytext=(8, 1560), fontsize=9.5, color=INK2, arrowprops=dict(arrowstyle='->', color=INK2, lw=0.8))
+    ax.plot([100, 250], [R95, R95], color=INK2, lw=0.8, ls=(0, (1, 2)))
+    ax.text(248, R95 - 6, '95 % of max clock', color=INK2, ha='right', va='top', fontsize=8.5)
+    ax.axvline(100 + r95, ymax=0.93, color=BLUE, lw=0.9, ls=(0, (3, 3)), alpha=0.6)
+    ax.annotate('', xy=(100, 1600), xytext=(100 + r95, 1600), arrowprops=dict(arrowstyle='<|-|>', color=BLUE, lw=0.9, shrinkA=0, shrinkB=0, mutation_scale=7))
+    ax.text(100 + r95 / 2, 1608, f'{r95:.0f} ms', color=BLUE, ha='center', va='bottom', fontsize=9)
+    hdr = dict(color='#333333', ha='center', va='top', fontsize=9.5, fontweight=600)
+    ax.text(50, 2052, 'MMA SPIKE', **hdr); ax.text(175, 2052, 'IDLE', **hdr)
+    ax.set_xlim(-2, 251); ax.set_ylim(1480, 2060)
+    ax.set_xticks([0, round(med), 50, 100, 150, 200, 250])
+    ax.set_xlabel('time since the MMA spike started (ms)'); ax.set_ylabel('SM clock (MHz)')
+    save(fig, 'fig1_3_two_stages_step.png')
 
 
 # ---------------- fig 2: during and after bursts of 20 / 50 / 100 ms
@@ -246,9 +290,13 @@ def fig2_alt(mode):
         axs[-1].set_xlim(-3, 255); axs[-1].set_xlabel('time since the MMA spike started (ms)')
         save(fig, 'fig2_3_recovery_panels.png')
     else:
+        # mode='labeled' -> fig2_5 (doc Figure 3 proposal): the strips layout without the zero-data line, and a label on each curve.
+        # fig2_4_recovery_strips.png stays the original.
+        labeled = mode == 'labeled'
         fig, ax = plt.subplots(figsize=(9, 4.8))
-        ax.plot(t0[mz], z[mz], color=ZERO_C, lw=1.4, ls=(0, (4, 2)))
-        ax.text(60, 1846, 'zero data (no cap)', color=INK2, ha='center', va='top', fontsize=9)
+        if not labeled:
+            ax.plot(t0[mz], z[mz], color=ZERO_C, lw=1.4, ls=(0, (4, 2)))
+            ax.text(60, 1846, 'zero data (no cap)', color=INK2, ha='center', va='top', fontsize=9)
         ax.axhline(R95, color=INK2, lw=0.8, ls=(0, (1, 2)))
         ax.text(252, R95 + 4, '95 % of max clock', color=INK2, ha='right', va='bottom', fontsize=8.5)
         for i, (T, c, t, u, r95) in enumerate(curves):
@@ -258,9 +306,13 @@ def fig2_alt(mode):
             ax.axvline(T, ymax=(2028 - 1480) / (2095 - 1480), color=c, lw=0.8, ls=(0, (2, 2)))
             m = (t >= -2) & (t <= T + 150); ax.plot(t[m], u[m], color=c, lw=1.6)
             recov(ax, T, c, r95, 1505 + 30 * (len(BURSTS) - 1 - i))
+            if labeled:   # label each curve in an empty spot next to it (placed by hand for the t2 medians)
+                x, y, ha, va = {20: (60, 1972, 'center', 'bottom'), 50: (68, 1690, 'center', 'top'), 100: (139, 1718, 'left', 'center')}[T]
+                ax.text(x, y, f'{T} ms spike', color=c, ha=ha, va=va, fontsize=10, fontweight='bold')
         ax.set_yticks(range(1500, 2001, 100)); ax.set_ylim(1480, 2095); ax.set_xlim(-3, 255)
         ax.set_xlabel('time since the MMA spike started (ms)'); ax.set_ylabel('SM clock (MHz)')
-        save(fig, 'fig2_4_recovery_strips.png')
+        name = 'fig2_5_recovery_labeled.png' if labeled else 'fig2_4_recovery_strips.png'
+        save(fig, name)
 
 
 # ---------------- fig 4 / 4.1: a 500 ms burst by the number of MMA SMs (4.1 adds the 500 ms after it)
@@ -452,39 +504,93 @@ def fig_gemv_side_by_side():
 
 
 # ---------------- fig10_3: clock and throughput overlaid (Keisuke #7: same gv10 runs). Both as % of the zero-data run, one y axis.
-def fig_gemv_overlay():
-    fig, axs = plt.subplots(1, 2, figsize=(12, 4.2), sharey=True, gridspec_kw=dict(wspace=0.12))
-    NUM['fig10_3'] = {}
+def fig_gemv_overlay(xmax=300, right_axis=True):
+    """Doc Figure 5. xmax=300: fig10_3 (the GEMV window). xmax=350: fig10_4, also 50 ms of idle after the GEMV stops.
+    Marks: the SM clock drop at the start of the GEMV, and the time the SM clock is back to max (>= 1950 MHz from then on)."""
+    key = ('fig10_3' if xmax <= 300 else 'fig10_4') if right_axis else 'fig10_5'; NUM[key] = {}   # fig10_5: (b) without the right y axis
+    fig, axs = plt.subplots(1, 2, figsize=(12 if xmax <= 300 else 13, 4.2 if key == 'fig10_3' else 4.4), sharey=True, gridspec_kw=dict(wspace=0.12))
     for ax, (x, c, lab) in zip(axs, (('Y', HBM_C, 'HBM GEMV'), ('Z', L2_C, 'L2 GEMV'))):
         u, z = G10[('gv10', x, 100, 'urand')], G10[('gv10', x, 100, 'zero')]
         t, cu = med_rows(u); _, cz = med_rows(z)
         k = 10   # 1 ms running mean of the 0.1 ms bins
         rc = 100 * np.convolve(cu, np.ones(k) / k, 'same') / np.convolve(cz, np.ones(k) / k, 'same')
-        m = (t >= 0) & (t <= 300)
+        m = (t >= 0) & (t <= xmax)
         a, b, ru = windows(u); _, _, rz = windows(z); rel = 100 * ru / rz
         xs = np.c_[a, b].ravel(); ys = np.repeat(rel, 2)
+        rec = 100 + first_stay(t, cu, 100, 1950)            # SM clock back to max, ms since the spike started
+        drop = float(np.nanmean(rc[(t >= 100) & (t < 110)]))
+        marks = key != 'fig10_3'                            # fig10_3 = the committed design (no marks); fig10_4 / fig10_5 add them
         ax.axvspan(0, 100, color='#000000', alpha=0.05, lw=0, zorder=0)
         ax.axhline(100, color=ZERO_C, lw=1.2, ls=(0, (4, 2)))
         ax.plot(t[m], rc[m], color=INK2, lw=1.3, label='SM clock')
         ax.plot(xs, ys, color=c, lw=2.2, label=f'{lab} throughput')
-        ax.text(50, 102.6, 'MMA SPIKE', color='#333333', ha='center', va='top', fontsize=9.5, fontweight=600)
-        ax.text(200, 102.6, 'GEMV', color='#333333', ha='center', va='top', fontsize=9.5, fontweight=600)
-        ax.set_xlim(0, 302); ax.set_ylim(80, 103)
+        hdr = dict(color='#333333', ha='center', va='top', fontsize=9.5, fontweight=600)
+        ax.text(50, 102.6, 'MMA SPIKE', **hdr); ax.text(200, 102.6, 'GEMV', **hdr)
+        if xmax > 300: ax.text((300 + xmax) / 2, 102.6, 'IDLE', **hdr); ax.axvline(300, color=INK2, lw=0.6, ls=(0, (1, 2)))
+        if marks:   # the clock drop the GEMV starts with, and the SM clock back to max
+            ax.annotate('', xy=(106, drop), xytext=(106, 100), arrowprops=dict(arrowstyle='->', color=INK2, lw=0.9, shrinkA=0, shrinkB=0))
+            ax.text(103, (drop + 100) / 2, f'SM clock\n{drop - 100:.0f} %', color=INK2, ha='right', va='center', fontsize=9)
+            ax.axvline(rec, ymax=0.93, color=c, lw=1.0, ls=(0, (3, 2)))
+            ax.text(rec - 1.5, 77, 'SM clock back to max', color=c, rotation=90, ha='right', va='bottom', fontsize=9)
+        ax.set_xlim(0, xmax + 2); ax.set_ylim(76 if marks else 80, 103)
         ax.set_xlabel('time since the MMA spike started (ms)')
         ax.set_title(f'({"a" if x == "Y" else "b"}) {lab}', loc='left', fontsize=10.5, color=INK)
-        ax.legend(loc='lower right', fontsize=9.5)
-        NUM['fig10_3'][lab] = dict(clock_rel_100_110=float(np.nanmean(rc[(t >= 100) & (t < 110)])), tput_rel_first10=float(rel[0]))
+        ax.legend(loc='lower left', fontsize=9.5, bbox_to_anchor=(0.0, 0.0)) if marks else ax.legend(loc='lower right', fontsize=9.5)
+        NUM[key][lab] = dict(clock_rel_100_110=drop, tput_rel_first10=float(rel[0]), sm_clock_back_to_max_ms_since_spike_start=rec)
     axs[0].set_ylabel('relative to zero-data spike (%)')
-    axs[1].yaxis.set_label_position('right'); axs[1].yaxis.tick_right(); axs[1].tick_params(axis='y', labelright=True, right=False)
-    axs[1].set_ylabel('relative to zero-data spike (%)')
+    if right_axis:
+        axs[1].yaxis.set_label_position('right'); axs[1].yaxis.tick_right(); axs[1].tick_params(axis='y', labelright=True, right=False)
+        axs[1].set_ylabel('relative to zero-data spike (%)')
     axs[0].text(4, 100.3, 'zero-data spike (no cap)', color=INK2, ha='left', va='bottom', fontsize=9)
-    save(fig, 'fig10_3_gemv_clock_throughput_overlay.png')
+    save(fig, f'{key}_gemv_clock_throughput_overlay.png')
+    print(NUM[key])
+
+
+# ---------------- fig10_6: doc Figure 5 with two y axes per panel: SM clock (MHz, left) and GEMV throughput (TB/s, right).
+# The two axes span the same fraction (76-103 %) of the max clock and of the zero-data GEMV rate, so the lines compare as in fig10_3.
+def fig_gemv_overlay_twin(xmax=300):
+    fig, axs = plt.subplots(1, 2, figsize=(13.5, 4.4), gridspec_kw=dict(wspace=0.42))
+    NUM['fig10_6'] = {}
+    for ax, (x, c, lab) in zip(axs, (('Y', HBM_C, 'HBM GEMV'), ('Z', L2_C, 'L2 GEMV'))):
+        u, z = G10[('gv10', x, 100, 'urand')], G10[('gv10', x, 100, 'zero')]
+        t, cu = med_rows(u)
+        k = 10   # 1 ms running mean of the 0.1 ms bins
+        cs = np.convolve(cu, np.ones(k) / k, 'same')
+        m = (t >= 0) & (t <= xmax)
+        a, b, ru = windows(u); _, _, rz = windows(z)
+        zr = float(np.median(rz)); rec = 100 + first_stay(t, cu, 100, 1950)
+        tx = ax.twinx(); tx.grid(False)
+        ax.axvspan(0, 100, color='#000000', alpha=0.05, lw=0, zorder=0)
+        ax.plot(t[m], cs[m], color=INK2, lw=1.3, label='SM clock')
+        xs = np.c_[a, b].ravel()
+        tx.plot(xs, np.repeat(rz, 2), color=c, lw=1.2, ls=(0, (4, 2)), alpha=0.8, label='GEMV, zero data')
+        tx.plot(xs, np.repeat(ru, 2), color=c, lw=2.2, label='GEMV, random data')
+        lo, hi = 0.76, 1.03
+        ax.set_ylim(lo * MAXC, hi * MAXC); tx.set_ylim(lo * zr, hi * zr)
+        ax.set_xlim(0, xmax + 2)
+        hdr = dict(color='#333333', ha='center', va='top', fontsize=9.5, fontweight=600)
+        ax.text(50, (hi - 0.004) * MAXC, 'MMA SPIKE', **hdr); ax.text(200, (hi - 0.004) * MAXC, 'GEMV', **hdr)
+        ax.axvline(rec, ymax=0.93, color=c, lw=1.0, ls=(0, (3, 2)))
+        ax.text(rec - 1.5, (lo + 0.005) * MAXC, 'SM clock back to max', color=c, rotation=90, ha='right', va='bottom', fontsize=9)
+        ax.set_xlabel('time since the MMA spike started (ms)')
+        ax.set_ylabel('SM clock (MHz)', color=INK2)
+        tx.set_ylabel(f'{lab} throughput (TB/s)', color=c); tx.tick_params(axis='y', colors=c, length=0)
+        for sp in ('top',): tx.spines[sp].set_visible(False)
+        tx.spines['right'].set_visible(False)
+        ax.set_title(f'({"a" if x == "Y" else "b"}) {lab}', loc='left', fontsize=10.5, color=INK)
+        NUM['fig10_6'][lab] = dict(zero_rate_TBps=zr, first10_TBps=float(ru[0]), sm_clock_back_to_max_ms_since_spike_start=rec)
+    from matplotlib.lines import Line2D   # one legend under both panels (line colours of the GEMV follow the panel)
+    fig.legend([Line2D([], [], color=INK2, lw=1.3), Line2D([], [], color='#333333', lw=2.2), Line2D([], [], color='#333333', lw=1.2, ls=(0, (4, 2)))],
+               ['SM clock (left axis)', 'GEMV throughput after a random-data spike (right axis)', 'GEMV throughput after a zero-data spike (right axis)'],
+               loc='lower center', bbox_to_anchor=(0.5, -0.13), ncol=3, fontsize=9.5, frameon=False)
+    save(fig, 'fig10_6_gemv_clock_throughput_twin_axes.png')
+    print(NUM['fig10_6'])
 
 
 def sm_share():
     """MMA throughput of n SMs against all 148 under the cap: n (1 - loss_n) / (148 (1 - loss_148)), per window,
     from the cap-loss table of results/mma_per_cycle_by_sm_count.md (rate ratio random / zero data, so the clock is included)."""
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'results', 'mma_per_cycle_by_sm_count.md')
+    src = os.environ.get('MMA_PER_CYCLE_MD') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'results', 'mma_per_cycle_by_sm_count.md')
     rows = {}
     for l in open(src):
         m = re.match(r'\| (\d+) \| ([-\d.]+) \[[^]]*\] \| ([-\d.]+) \[[^]]*\] \| ([-\d.]+) \[', l)
@@ -497,16 +603,19 @@ def sm_share():
 def summary():
     """The doc numbers of sections 1-5, from NUM."""
     print('\nDoc numbers (sections 1-5):')
-    print(json.dumps({k: NUM[k] for k in ('fig0', 'fig1', 'fig1_1', 'fig2', 'fig4_1', 'fig9', 'fig10', 'fig10_3') if k in NUM}, indent=1, default=float))
+    print(json.dumps({k: NUM[k] for k in ('fig0', 'fig1', 'fig1_1', 'fig1_3', 'fig2', 'fig4_1', 'fig9', 'fig10', 'fig10_3', 'fig10_6') if k in NUM}, indent=1, default=float))
 
 
 if __name__ == '__main__':
     if len(sys.argv) > 1:   # build only the named figures, e.g. fig0 fig2
-        for f in sys.argv[1:]: {'fig0': lambda: fig0(with_code=False), 'fig1_1': lambda: fig1(with_recovery=True), 'fig2': fig2, 'fig2_shaded': lambda: fig2(shaded=True), 'fig2_panels': lambda: fig2_alt('panels'), 'fig2_strips': lambda: fig2_alt('strips'),
-                                 'fig10': fig_gemv_merged, 'fig10_1': lambda: fig_gemv_merged(throughput_only=True), 'fig10_2': fig_gemv_side_by_side, 'fig10_3': fig_gemv_overlay, 'sm_share': sm_share}[f]()
+        for f in sys.argv[1:]: {'fig0': lambda: fig0(with_code=False), 'fig1_1': lambda: fig1(with_recovery=True), 'fig0_3': lambda: fig0(with_code=False, name='fig0_3_throughput.png', peak_label='data-sheet peak'), 'fig1_3': fig1_step,'fig2': fig2, 'fig2_shaded': lambda: fig2(shaded=True), 'fig2_panels': lambda: fig2_alt('panels'), 'fig2_strips': lambda: fig2_alt('strips'), 'fig2_labeled': lambda: fig2_alt('labeled'),
+                                 'fig10': fig_gemv_merged, 'fig10_1': lambda: fig_gemv_merged(throughput_only=True), 'fig10_2': fig_gemv_side_by_side, 'fig10_3': fig_gemv_overlay, 'fig10_4': lambda: fig_gemv_overlay(350), 'fig10_5': lambda: fig_gemv_overlay(right_axis=False), 'fig10_6': fig_gemv_overlay_twin, 'sm_share': sm_share}[f]()
         sys.exit(0)
     fig0(); fig0(with_code=False); fig1(); fig1(with_recovery=True); fig2(); fig4(); fig4(with_recovery=True); fig5()
     fig_clock_tput('Y', HBM_C, 'HBM GEMV', 'fig7_hbm_clock_throughput.png', show_lost=False)
     fig_clock_tput('Z', L2_C, 'L2 GEMV', 'fig8_l2_clock_throughput.png', show_lost=True)
-    fig9(); fig_gemv_merged(); fig_gemv_overlay(); sm_share(); summary()
+    fig9(); fig_gemv_merged(); fig_gemv_overlay(); sm_share()
+    # the versions in the doc of 2026-12-03: Figures 1, 2, 3 and 5 (results/doc_figs.md)
+    fig0(with_code=False, name='fig0_3_throughput.png', peak_label='data-sheet peak'); fig1_step(); fig2_alt('labeled')
+    fig_gemv_overlay(350); fig_gemv_overlay(right_axis=False); fig_gemv_overlay_twin(); summary()
     json.dump(NUM, open(os.path.join(OUT, 'numbers_spike_gemv.json'), 'w'), indent=1, default=float)

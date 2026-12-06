@@ -1,18 +1,38 @@
 # Doc figures and numbers
 
-The doc: "The Missing Term in Speed of Light: Power Capping on Modern GPUs" (draft of December 2026). It replaces the earlier blog
+The doc: "The Missing Term in Speed of Light: Power Capping on Modern GPUs" (version of 2026-12-03). It replaces the earlier blog
 for these claims; `results/blog_figs.md` gives the numbers of the earlier blog (with other thresholds, see below).
 
-Scripts (figures in `results/fig/doc/`, numbers in `results/fig/doc/numbers_*.json`):
+## How to make every figure and number
+
+On the study data (figures in `results/fig/doc/`, numbers in `results/fig/doc/numbers_*.json`):
 
 ```
+make cfg                      # the loaders read cfg/ for rows without a .cfg file
 cd analysis
-LM_DATA=/scratch/$USER/b200pl/data:<dir of the older jobs> python doc_figs.py              # sections 1-5
-LM_DATA=/scratch/$USER/b200pl/data python doc_figs_colocation.py                           # section 6
+LM_DATA=/scratch/$USER/b200pl/data:<dir of the older jobs> python doc_figs.py     # up to Observation 4
+LM_DATA=/scratch/$USER/b200pl/data python doc_figs_colocation.py                  # case study
 ```
 
-`doc_figs.py` needs the older jobs l1 (24360) and wa (24580) for Figure 4, so LM_DATA must list both data directories.
-`doc_figs_colocation.py` reads the tables of `results/schedule_gemv.md` (from `schedule_gemv.py`) and, for the energy figure, the raw rows of set qgk.
+`doc_figs.py` needs the older jobs l1 (24360) and wa (24580) for Figure 4, so LM_DATA lists both data directories.
+
+On your own data (in a copy of the repository: the scripts write over `results/fig/doc/`):
+
+1. Run the sets `t2 l1 wa gv2_smoke gv10 gv10u k` (4 GPUs, about 40 min) and `qgk qgs` (8 GPUs; `schedule_gemv.py`
+   also reads `qgabA qgabB qgo qgy qgt`, about 25 min for all). See README.md, Build and run.
+2. Set `JOB_<SET>` for each set. A comma-separated list pools several jobs, for example jobs with fewer GPUs each.
+3. Write the two tables that the figure scripts read, then make the figures:
+
+   ```
+   cd analysis
+   python mma_per_cycle_by_sm_count.py > my_mma_per_cycle.md      # set k: "112 SMs give about 85 %"
+   python schedule_gemv.py > my_schedule_gemv.md                  # qg* sets: the case study
+   MMA_PER_CYCLE_MD=my_mma_per_cycle.md python doc_figs.py
+   SCHEDULE_GEMV_MD=my_schedule_gemv.md python doc_figs_colocation.py
+   ```
+
+Check: this path on the data of an independent rerun (6 boards, jobs 26368-26387) gave S96 +5.52 %, cap adds 122.7 ms
+(sequential), and 0.86 for 112 SMs against 148.
 
 ## Thresholds
 
@@ -26,59 +46,51 @@ LM_DATA=/scratch/$USER/b200pl/data python doc_figs_colocation.py                
 
 | Doc figure | File | Data |
 |---|---|---|
-| 1 | `fig0_2_throughput.png` (`fig0_kernel.png`: with the pseudocode) | set t2 (job 24635), 16 runs per length |
-| 2 | `fig1_2_two_stages_recovery.png` (`fig1_two_stages.png`: the burst only) | t2, 100 ms |
-| 3 | `fig2_1_recovery.png` | t2, 20 / 50 / 100 ms |
-| 4 | `fig4_1_sm_count_recovery.png` (`fig4_sm_count.png`: the burst only) | l1 (24360), wa (24580), 500 ms |
-| 5 | `fig10_3_gemv_clock_throughput_overlay.png` (also `fig7_*`, `fig8_*`, `fig9_*`, `fig10_*`) | gv10 (25717, 25718), gv2_smoke (25723) |
+| 1 | `fig0_3_throughput.png` (`fig0_2`: peak labelled "spec"; `fig0_kernel`: with the pseudocode) | set t2 (job 24635), 16 runs per length; 500 ms: l1, wa |
+| 2 | `fig1_3_two_stages_step.png` (`fig1_2`: the earlier layout) | t2, 100 ms |
+| 3 | `fig2_5_recovery_labeled.png` (`fig2_1`: the earlier layout) | t2, 20 / 50 / 100 ms |
+| 4 | `fig4_1_sm_count_recovery.png` (`fig4_sm_count.png`: the spike only) | l1 (24360), wa (24580), 500 ms |
+| 5 | `fig10_6_gemv_clock_throughput_twin_axes.png` (`fig10_3` to `fig10_5`: relative to the zero-data run) | gv10 (25717, 25718) |
 | 6 | `fig0_coloc_schematic.png` | qgk (25766), Ap-Z and S96-Z medians |
 | 7 | `fig2_2_l2_coloc_sweep.png` | qgk, median [min, max] over 7 boards |
-| 9 (text: "Figure 10") | `fig4_l2_time_energy.png` | qgk raw rows, 35 launches per arm pooled, 95 % bootstrap bars |
+
+`fig4_l2_time_energy.png` (energy against speed-up) was in the doc of 2026-12-01 and is not in the current one.
+The script still makes it; its numbers are in the script output below.
 
 ## Numbers
 
-| Section | Quantity | Doc | Script value | Source |
+| Doc section | Quantity | Doc | Script value | Source |
 |---|---|---|---|---|
-| 1 | bf16 peak | 2.25 PFLOP/s | 2245 TFLOP/s | `doc_figs.py` fig0 |
-| 1 | zero data, 20 / 50 / 100 / 500 ms | at the peak | 2239 / 2241 / 2242 / 2244 TFLOP/s | fig0 |
-| 1, 3 | random data, 20 / 50 / 100 / 500 ms | -5 / - / -10 / -15 % | 2126 / 2117 / 2013 / 1906 TFLOP/s (-5.3 / -5.7 / -10.3 / -15.1 %) | fig0 |
-| 2 | short spike on 148 SMs | ~1300 W random, < 600 W zero | 1310 W, 586 W | `results/thresholds_by_sm_count.md` |
-| 2 | HBM clock under the cap | not lowered | 3996 MHz in all samples | `results/hbm_clock.md` |
-| 3 | big step down | ~40 ms | 40.4 ms (the "1st step" of `results/limits_single_burst.md`) | `limits_single_burst.py` |
-| 3 | start dip | ~2 ms, also with zero data | 0-2 ms | `results/limits_single_burst.md`, `results/cross_domain_throttle.md` |
-| 3 | 500 ms "third step" | - | the "2nd step" of `results/limits_single_burst.md`, at about 400 ms | `limits_single_burst.py` |
-| 3 | 100 ms spike: to 95 % | 61 ms | 61.0 ms | fig1_1, fig2 |
-| 3 | 50 ms spike: to 95 % / all the way | 48 / ~104 ms | 48.0 / 103.9 ms | fig2 |
-| 3 | 100 ms spike: all the way | ~104 ms | 103.6 ms | fig2 |
-| 3 | 20 ms spike | < 1 ms | 0.0 ms to 95 %, 0.15 ms to 1950 MHz | fig2 |
-| 4 | 96 SMs | under 1000 W, back at once | 933 W (20 ms burst); 1845 MHz at 420-480 ms; 0 ms | `results/thresholds_by_sm_count.md`; fig4_1 |
-| 4 | to 95 % after 500 ms: 104 / 120 / 136 / 148 SMs | legend | 0 / 35 / 53 / 62 ms | fig4_1 |
-| 4 | 112 SMs against 148 | ~85 % | 0.856 (40-400 and 400-1200 ms) | `doc_figs.py` sm_share |
-| 5 | clock 100-110 ms after the spike | ~1680 MHz vs 1965 | 1684 (HBM run), 1680 (L2 run) vs 1964 MHz | fig7, fig8 |
-| 5 | HBM GEMV | 7.42 vs 7.48 TB/s | 7.421 vs 7.476 TB/s (-0.73 %) | fig7; `results/gemv_after_burst.md` |
-| 5 | L2 GEMV | 10.8 vs 12.6 TB/s, 7.3 ms | 10.80 vs 12.64 TB/s (-14.5 %), 7.25 ms | fig8, fig10 |
-| 5 | back to 1950 MHz after the spike | L2 101 ms, HBM 200 ms, idle 104 ms | 101.5, 199.6; idle 103.6 (t2) | fig9; fig2. In the same job (gvi) idle is 106 ms (`results/gemv_after_burst.md`) |
-| 6 | zero data, every split | 895-900 ms | 894.6-899.5 ms | `doc_figs_colocation.py` derived |
-| 6 | cap adds: sequential / 64-96 SMs | 124 / 64-79 ms | 123.8 / 79.4, 69.2, 64.2 ms | derived |
-| 6 | MMA clock S96 vs sequential | 1723 vs 1548 MHz | 1723 vs 1548 MHz | `results/schedule_gemv.md` |
-| 6 | MMA work per ms per SM, S96 | ~11 % more | +11.2 % (S64 +9.2, S80 +10.6) | derived |
-| 6 | totals S112 / S128 / S64 | 993 / 1007 / 978 ms | 993.4 / 1006.6 / 978.3 ms | derived |
-| 6 | best split | 96, 5.4 % sooner | S96 +5.39 % (S80 +5.30 %) | `results/schedule_gemv.md` gain table |
-| 6 | L2 GEMV rate per SM | ~79 GB/s, 16-148 SMs | 79.4-79.5 GB/s (qgs) | `results/schedule_gemv.md` |
-| 6 | energy 64-112 / 128 SMs | +4-6 % / ~2 % | +4.1 / 5.0 / 5.2 / 5.7 % / +2.1 % (pooled) | `doc_figs_colocation.py` energy |
-| 6 | mean power sequential / colocated | ~880 / ~980 W | 882.8 / 978.8 (S96), 975.7 (S80) W | energy (pooled) |
-| 6 | S112 against S80 / S96 | 955 vs 980 W, 994 vs 966 ms | 954.7 W; 994.2 vs 965.6 / 966.8 ms (pooled means) | energy (pooled) |
+| Tensor cores | bf16 peak | 2.25 PFLOP/s | 2245 TFLOP/s | `doc_figs.py` fig0 |
+| Tensor cores | zero data, 20 / 50 / 100 / 500 ms | at the peak | 2239 / 2241 / 2242 / 2244 TFLOP/s | fig0 |
+| Obs. 1 | random data, 20 / 100 ms | -5 / -10 % | 2126 / 2013 TFLOP/s (-5.3 / -10.3 %) | fig0 |
+| Tensor cores | MMA spike on 148 SMs | ~1300 W random, < 600 W zero | 1310 W, 586 W | `results/thresholds_by_sm_count.md` |
+| Obs. 1 | big step down | after ~40 ms | median 37.7 ms over 16 runs (25-75 %: 36.4-40.8 ms) | fig1_3 |
+| Obs. 1 | start dip | brief, also with zero data | 0-2 ms | `results/limits_single_burst.md`, `results/cross_domain_throttle.md` |
+| Obs. 2 | 100 ms spike: to 95 % / all the way | 61 / ~104 ms | 61.0 / 103.6 ms | fig1_3, fig2 |
+| Obs. 2 | 50 ms spike: to 95 % / all the way | 48 / ~104 ms | 48.0 / 103.9 ms | fig2 |
+| Obs. 2 | 20 ms spike | < 1 ms | 0.0 ms to 95 %, 0.15 ms to 1950 MHz | fig2 |
+| Obs. 3 | 96 SMs | under 1000 W, back at once | 933 W (20 ms spike); 1845 MHz at 420-480 ms; 0 ms | `results/thresholds_by_sm_count.md`; fig4_1 |
+| Obs. 3 | to 95 % after 500 ms: 96 / 104 / 120 / 136 / 148 SMs | legend | 0 / 0 / 35 / 53 / 62 ms | fig4_1 |
+| Obs. 3, Lessons | 112 SMs against 148 | ~85 % with ~76 % of the SMs | 0.856 (40-400 and 400-1200 ms); 112 / 148 = 0.757 | `doc_figs.py` sm_share |
+| Obs. 4 | SM clock at the GEMV start | ~15 % low | -14.4 % (HBM run), -14.5 % (L2 run), 100-110 ms after the spike start | fig10_3 |
+| Obs. 4 | HBM GEMV | almost full speed | 7.42 TB/s (first 10 ms) vs 7.45 TB/s after a zero-data spike | fig10_6 |
+| Obs. 4 | HBM GEMV: SM clock back to max | when the GEMV stops, 200 ms after the spike | 199.6 ms after the spike end | fig10_6 |
+| Obs. 4 | L2 GEMV | ~15 % slow at the start | 10.80 vs 12.63 TB/s (-14.5 %) | fig10_6 |
+| Obs. 4 | L2 GEMV: SM clock back to max | ~100 ms after the spike | 101.5 ms after the spike end | fig10_6 |
+| Case study | zero data, every split | sequential is about the fastest | 894.6 ms (sequential); 894.7-899.5 ms for the splits | `doc_figs_colocation.py` derived |
+| Case study | cap adds: sequential / 64-96 SMs | 124 / 64-79 ms | 123.8 / 79.4, 69.2, 64.2 ms | derived |
+| Case study | MMA work per ms per SM, S96 | ~11 % more | +11.2 % (S64 +9.2, S80 +10.6) | derived |
+| Case study | total, 64 SMs | 978 ms | 978.3 ms | derived |
+| Case study | best split | 96, 5.4 % sooner | S96 +5.39 % (S80 +5.30 %) | `results/schedule_gemv.md` gain table |
 
-The section 6 times in the text are medians over the 7 boards (993.4 ms for S112), but the energy paragraph uses
-the pooled means of 35 launches (994.2 ms). The two statistics differ by up to 3 ms.
+The case-study times are medians over the 7 boards. The pooled means of the 35 launches per arm (below) differ by up to 3 ms.
 
 ## Script output
 
-The full output of both scripts (the clock traces are in the JSON files):
-
 ```
 doc_figs_colocation.py
-Doc section 6 (L2 GEMV, qgk medians over 7 boards):
+Case study (L2 GEMV, qgk medians over 7 boards):
   arm     urand ms  zero ms  cap adds ms  gain (board median) %  MMA clock  MMA work/ms/SM vs seq %
   S64-Z      978.3    898.9         79.4                 +4.04       1692                     +9.2
   S80-Z      966.0    896.8         69.2                 +5.30       1715                    +10.6
@@ -87,7 +99,7 @@ Doc section 6 (L2 GEMV, qgk medians over 7 boards):
   S128-Z    1006.6    894.7        111.9                 +1.27       1606                     +3.5
   Ap-Z      1018.4    894.6        123.8                 +0.00       1548                     +0.0
 
-Pooled launches (7 boards x 5 rounds), random data: mean time, mean power, energy and speed-up against Ap-Z:
+Pooled launches (7 boards, 35 launches per arm), random data: mean time, mean power, energy and speed-up against Ap-Z:
   Ap-Z     1017.3 ms   882.8 W    898.1 J
   S64-Z     978.0 ms   956.1 W    935.1 J  faster +4.01 %  energy +4.12 %
   S80-Z     966.8 ms   975.7 W    943.3 J  faster +5.22 %  energy +5.03 %
