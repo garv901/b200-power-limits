@@ -1,4 +1,4 @@
-"""Config sets for build/burst (build/schedule for the q* sets, build/ridge/ridge for the ridge_* sets): python3 harness/configs.py -> cfg/<set>_r<rank>.txt (one file per GPU: rank 0..7 for the dom*, cd*, qo, qk, qcs, qn, qg* and rep sets, else 0..3).
+"""Config sets for build/burst (build/schedule for the q* sets, build/ridge/ridge for the ridge_* sets): python3 harness/configs.py -> cfg/<set>_r<rank>.txt (one file per GPU: rank 0..7 for the dom*, cd*, qo, qk, qcs, qn, qg*, qr* and rep sets, else 0..3).
 
 Each line is one launch (key=val). The burst kernel idles reset_s = 2 s before each launch and drops the row if NVML 0x4 is set.
 The ridge_* sets are different: build/ridge/ridge idles pre_idle_ms = 300 ms before each launch and keeps all rows
@@ -321,7 +321,7 @@ def qgt(seed):
         arms[f'B10-{x}'] = f'X={x} pat=60xHq{HQ // 60}:{x}q{q / 60:.2f}'
         arms[f'B20-{x}'] = f'X={x} pat=30xHq{HQ // 30}:{x}q{q / 30:.2f}'
     return rounds([PAIR(f'name=qgt arm={a} hr=none {p}') for a, p in arms.items()], 5, seed)
-# A/B of the MMA loop (new build/schedule against build/schedule_main = main before the GEMV kinds): the same rows in both sets.
+# A/B of the MMA loop (new build/schedule against build/schedule_ref = kernel/schedule.cu before the GEMV kinds, see Makefile): the same rows in both sets.
 def _qgab(): return [PAIR(f'name=qgab arm=Hq hr=none pat=Hq{HQ // 2}'), PAIR(f'name=qgab arm=Ap-F hr=none {QK_POOL["F"]} pat=Hp,Fp'),
                      PAIR(f'name=qgab arm=S112-F hr=none {QK_POOL["F"]} nh=112 pat=Hp,Fp patb=Fp,Hp')]
 def qgabA(seed): return rounds(_qgab(), 4, seed)

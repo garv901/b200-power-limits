@@ -1,6 +1,7 @@
 """The figures of the doc ("The Missing Term in Speed of Light"), section 6: MMA colocated with a GEMV (L2 GEMV = Z, HBM GEMV = Y),
 against running in sequence, and the numbers that the doc takes from them. Sections 1-5: doc_figs.py.
-Data: results/schedule_gemv.md (analysis/schedule_gemv.py). qgk: job 25766, 7 boards. qgs: job 25762 (rested GPU).
+Data: the tables that analysis/schedule_gemv.py prints (default: results/schedule_gemv.md; qgk = job 25766 on 7 boards, qgs = job 25762).
+For your own jobs: JOB_QGK=<id> ... python schedule_gemv.py > <file>, then SCHEDULE_GEMV_MD=<file> JOB_QGK=<id> python doc_figs_colocation.py.
 Medians over boards; bars and bands = min / max board. The energy figure reads the raw qgk rows (LM_DATA).
 Output: results/fig/doc/ (figures, numbers_colocation.json); the printed numbers are in results/doc_figs.md.
 
@@ -20,7 +21,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, '..', 'results', 'schedule_gemv.md')
+SRC = os.environ.get('SCHEDULE_GEMV_MD') or os.path.join(HERE, '..', 'results', 'schedule_gemv.md')
 OUT = os.path.join(HERE, '..', 'results', 'fig', 'doc'); os.makedirs(OUT, exist_ok=True)
 INK, INK2, GRID = '#111111', '#666666', '#e6e6e6'
 BLUE, PURPLE = '#2a78d6', '#5600b3'
@@ -57,8 +58,8 @@ def save(fig, name):
     p = os.path.join(OUT, name); fig.savefig(p, dpi=200, bbox_inches='tight', pad_inches=0.15); plt.close(fig); print(p)
 
 
-QGS = {r[0]: r for r in table('## qgs (job 25762)')}
-T = {(r[0], r[1]): r for r in table('## qgk (job 25766)')}          # arm, data -> total ms, MMA clock, energy
+QGS = {r[0]: r for r in table('## qgs (job ')}
+T = {(r[0], r[1]): r for r in table('## qgk (job ')}          # arm, data -> total ms, MMA clock, energy
 G = {r[0]: r for r in table('## qgk: gain of the split')}
 
 
@@ -206,20 +207,21 @@ def fig4_l2_energy():
     """L2 GEMV only, random data. Each point = one split against the sequential schedule.
     The NVML energy counter is read once before and once after each ~1 s launch, so one launch's energy is noisy
     (about +-20-35 J sd between rounds on the same GPU; time is within ~2 ms). So we pool all launches of an arm
-    (7 GPUs x 5 rounds = 35) and compare means: x = T_seq / T_split - 1, y = E_split / E_seq - 1 (%).
+    (boards x rounds; 7 x 5 = 35 in job 25766) and compare means: x = T_seq / T_split - 1, y = E_split / E_seq - 1 (%).
     Bars = 95 % bootstrap interval (resampling launches of both arms, 4000 draws).
     Raw rows: set qgk, job 25766, read with analysis/schedule_shared_pools.load (LM_DATA)."""
     import sys, collections
     sys.path.insert(0, HERE)
     from schedule_shared_pools import load
     D = collections.defaultdict(list)
+    boards = set()
     for r in load('qgk'):
-        if r['arm'].endswith('-Z') and r['data'] == 'urand': D[r['arm']].append((r['energy_J'], r['total_ms']))
+        if r['arm'].endswith('-Z') and r['data'] == 'urand': D[r['arm']].append((r['energy_J'], r['total_ms'])); boards.add(r['gpu'])
     A = {a: np.array(v) for a, v in D.items()}
     ref = A['Ap-Z']; rng = np.random.default_rng(0)
     ns = [64, 80, 96, 112, 128]
     fig, ax = plt.subplots(figsize=(6.4, 4.3))
-    out = {'n_launches': {a: len(v) for a, v in A.items()}, 'P_W': {a: float(v[:, 0].mean() / v[:, 1].mean() * 1e3) for a, v in A.items()},
+    out = {'boards': len(boards), 'n_launches': {a: len(v) for a, v in A.items()}, 'P_W': {a: float(v[:, 0].mean() / v[:, 1].mean() * 1e3) for a, v in A.items()},
            'mean_ms': {a: round(float(v[:, 1].mean()), 1) for a, v in A.items()}, 'mean_J': {a: round(float(v[:, 0].mean()), 1) for a, v in A.items()}}
     for n in ns:
         x = A[f'S{n}-Z']
@@ -300,7 +302,7 @@ def fig_schematic():
 
 
 def derived():
-    """The numbers of doc section 6 that are computed from the qgk tables (medians over the 7 boards)."""
+    """The numbers of the case study that are computed from the qgk tables (medians over the boards)."""
     MW = {(r[0], r[1]): r for r in table('## qgk: clock and per-SM rate of each group')}
     G = {r[0]: r for r in table('## qgk: gain of the split')}   # median over boards of T_Ap / T_S - 1
     out = {}
@@ -312,13 +314,14 @@ def derived():
                         gain_vs_seq_pct=num(G[arm][1])[0] if arm in G else 0.0,
                         mma_work_per_ms_per_sm_vs_seq_pct=round(100 * (w / w0 - 1), 1))
     NUM['derived'] = out
-    print('\nDoc section 6 (L2 GEMV, qgk medians over 7 boards):')
+    nb = NUM.get('energy_l2', {}).get('boards')
+    print(f'\nCase study (L2 GEMV, qgk medians over {nb or "the"} boards):')
     print('  arm     urand ms  zero ms  cap adds ms  gain (board median) %  MMA clock  MMA work/ms/SM vs seq %')
     for a, d in out.items():
         print(f'  {a:7s} {d["urand_ms"]:8.1f} {d["zero_ms"]:8.1f} {d["cap_adds_ms"]:12.1f} {d["gain_vs_seq_pct"]:+21.2f} {d["mma_clock"]:10.0f} {d["mma_work_per_ms_per_sm_vs_seq_pct"]:+24.1f}')
     if 'energy_l2' in NUM:
         e = NUM['energy_l2']
-        print('\nPooled launches (7 boards x 5 rounds), random data: mean time, mean power, energy and speed-up against Ap-Z:')
+        print(f'\nPooled launches ({e["boards"]} boards, {e["n_launches"]["Ap-Z"]} launches per arm), random data: mean time, mean power, energy and speed-up against Ap-Z:')
         for a in ['Ap-Z'] + [f'S{n}-Z' for n in (64, 80, 96, 112, 128)]:
             n = int(a[1:-2]) if a != 'Ap-Z' else None
             extra = f'  faster {e[n]["faster_pct"]:+.2f} %  energy {e[n]["more_energy_pct"]:+.2f} %' if n else ''

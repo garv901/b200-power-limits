@@ -35,7 +35,11 @@ Most scripts have a result file in `results/` with the same name.
    make && make cfg
    ```
 
-3. Submit one or more config sets from the top directory of the repository. Use any partition with a time limit of 30 min or more:
+3. Submit one or more config sets from the top directory of the repository.
+   The sets `dom*`, `cd*`, `qo`, `qk`, `qcs`, `qn`, `qg*`, `qr*` and `rep` have configs for 8 GPUs; all other sets have configs for 4.
+   Ask for at most that many GPUs: a GPU without a config file stops with `missing cfg/<set>_r<rank>.txt`.
+   Set the time limit from the run times: the sets of the doc figures (`t2 l1 wa gv2_smoke gv10 gv10u k`) take about 40 min in one job,
+   the `qg*` sets about 25 min (results files give the time of each set). For example:
 
    ```
    mkdir -p logs
@@ -48,8 +52,12 @@ Most scripts have a result file in `results/` with the same name.
    Run set `dom2` on the board first (`analysis/clock_domains.py`), then set `LM_DOMS=A` or `LM_DOMS=B` to the variant that it finds
    (see Clock domains below). Without Slurm, run `harness/job.sh` with `SLURM_JOB_ID=<tag>` and `SLURM_SUBMIT_DIR=<repository root>`.
 5. Do the analysis. Each script reads the job number of each set from `lmdata.py`. For your own jobs, set `JOB_<SET>` for each set
-   that the script reads (table below). A set can have a comma-separated list of jobs (for example `JOB_GV10=25717,25718`).
-   If no file of a set is found, the loader writes a warning.
+   that the script reads (table below). A set can have a comma-separated list of jobs (for example `JOB_GV10=25717,25718`); the loader
+   pools their rows. If no file of a set is found, the loader writes a warning.
+   Two scripts also read a result file of another script: `doc_figs.py` (`MMA_PER_CYCLE_MD=<output of mma_per_cycle_by_sm_count.py>`)
+   and `doc_figs_colocation.py` (`SCHEDULE_GEMV_MD=<output of schedule_gemv.py>`). Without these variables they read the files in `results/`.
+   The figure scripts write over the figures in `results/fig/`. To keep the reference figures, run them in a copy of the repository.
+   The steps for each number of the doc are in `results/doc_figs.md`.
 
    ```
    cd analysis && LM_DATA=/scratch/$USER/b200pl/data JOB_P1=<id> JOB_L1=<id> JOB_WA=<id> JOB_E1S=<id> python limits_single_burst.py
