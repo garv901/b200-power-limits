@@ -120,6 +120,30 @@ def amd_qc(seed):
         arms[f'B10-{x}'] = f'X={x} pat=60xHq{HQ // 60}:{x}q{3 * Q100[x] / 60:.2f}'
     return rounds([PAIR(f'name=qc arm={a} hr=none {"" if "pat=" in p else "pat="}{p}') for a, p in arms.items()], 5, seed)
 
+
+# Phase 2: clock domains (port of the dom2 / cdx sets; build/amd/burst). On MI300X the XCD id is read from the hardware,
+#   so no map is inferred; the sets test whether the XCD is the clock domain and how the cap cut spreads over XCDs.
+# amd_dom (as dom2): MFMA (M phase, 1.5 s) on one CU (slot 0) of one XCD, or on all 38 CUs of one XCD; the FMA ruler runs on every CU
+#   (gap=dense), and cu_win gives the clock of every CU over 300-1450 ms. Zero data (no cap), plus urand for the whole-XCD rows.
+DOM_BASE = 'gap=dense n=304 cuwin=300:1450'
+def _mper(d, k): return 'mper=' + '.'.join(str(k if i == d else 0) for i in range(8))
+def amd_dom(seed):
+    it = [f'name=dom arm=idle pat=G1750 {DOM_BASE} data=zero']
+    it += [f'name=dom arm=one{d} {_mper(d, 1)} pat=G50,M1500,G200 {DOM_BASE} data=zero' for d in range(8)]
+    it += [PAIR(f'name=dom arm=xcd{d} mdom={d} pat=G50,M1500,G200 {DOM_BASE}') for d in range(8)]
+    return rounds(it, 2, seed)
+
+
+# amd_cdx (as cdx): MFMA on all CUs of some XCDs (mdom), the ruler on every CU (gap=dense). Does the cap cut reach the light XCDs?
+#   L0 all 8 XCDs, L1 7, L2 6, L4a XCDs 0-3, L4e even XCDs, L4o odd XCDs, B0 one XCD; S228 / S152 = the same CU count as L2 / L4,
+#   spread over all XCDs (mk), for concentrated against spread. urand / zero pairs, M phase 1200 ms, 3 rounds.
+CDX_ARMS = {'L0': 'mdom=0.1.2.3.4.5.6.7', 'L1': 'mdom=0.1.2.3.4.5.6', 'L2': 'mdom=0.1.2.3.4.5', 'L4a': 'mdom=0.1.2.3',
+            'L4e': 'mdom=0.2.4.6', 'L4o': 'mdom=1.3.5.7', 'B0': 'mdom=0', 'S228': 'mk=228', 'S152': 'mk=152'}
+CDX_BASE = 'gap=dense n=304 cuwin=400:1250'
+def amd_cdx(seed):
+    pre = [f'name=cdx arm=idle pat=G1550 {CDX_BASE} data=urand', f'name=cdx arm=H100 pat=H100,G300 {CDX_BASE} data=urand']
+    return pre + rounds([PAIR(f'name=cdx arm={a} {m} pat=G50,M1200,G300 {CDX_BASE}') for a, m in CDX_ARMS.items()], 3, seed)
+
 # The ruler FMA on every CU (hr=all, the B200 default) costs 3 % of the MFMA speed on MI300X and lowers the clock by 3 %
 # (set amd_smoke: 733 vs 756 TFLOP/s, 1342 vs 1381 MHz), because the ruler wave shares a SIMD with an MFMA wave and adds power.
 # The main sets run it on the 8 tracer CUs only (hr=tracer); clock64 is still logged on every CU.
@@ -128,7 +152,8 @@ def _hr(fn): return lambda seed: [l.replace(' round=', HR + ' round=', 1) for l 
 amd_p1, amd_l1, amd_l3, amd_gv = _hr(amd_p1), _hr(amd_l1), _hr(amd_l3), _hr(amd_gv)
 
 SETS = {'amd_smoke': (amd_smoke, 2000), 'amd_p1': (amd_p1, 2010), 'amd_l1': (amd_l1, 2040), 'amd_l3': (amd_l3, 2050), 'amd_gv': (amd_gv, 2060),
-        'amd_qs': (amd_qs, 2100), 'amd_qk': (amd_qk, 2110), 'amd_qc': (amd_qc, 2120)}
+        'amd_qs': (amd_qs, 2100), 'amd_qk': (amd_qk, 2110), 'amd_qc': (amd_qc, 2120),
+        'amd_dom': (amd_dom, 2200), 'amd_cdx': (amd_cdx, 2210)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)

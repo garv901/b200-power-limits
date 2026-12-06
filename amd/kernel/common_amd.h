@@ -64,9 +64,11 @@ __global__ void mark_k(u64* m) { m[0] = gt(); __threadfence_system(); }
 // ---------------- gpu_metrics sampler (1 ms): power, gfxclk per XCD, UCLK, hotspot temperature, PPT residency, energy
 // Format 1.9 = a list of attributes: u64 encoding (unit << 24 | type << 20 | id << 10 | instances), then the values.
 // Attribute ids from enum amdgpu_metrics_attr_id (drivers/gpu/drm/amd/include/kgd_pp_interface.h).
-enum { A_TEMP_HOTSPOT = 0, A_SOCKET_POWER = 3, A_ENERGY_ACC = 7, A_PPT_RES = 11, A_GFXCLK = 33, A_UCLK = 37 };
+enum { A_TEMP_HOTSPOT = 0, A_SOCKET_POWER = 3, A_ENERGY_ACC = 7, A_PROCHOT_RES = 10, A_PPT_RES = 11, A_STHM_RES = 12, A_VRTHM_RES = 13, A_HBMTHM_RES = 14,
+       A_GFXCLK = 33, A_UCLK = 37 };
+// reasons bits of a sample (the counter moved since the last sample): 0x4 PPT, 0x8 socket thermal, 0x10 VR thermal, 0x20 HBM thermal, 0x40 PROCHOT
 constexpr double ENERGY_UJ = 15.259;   // uJ per ENERGY_ACCUMULATOR count on MI300X (amd-smi TOTAL_ENERGY_CONSUMPTION / counter)
-struct Metrics { bool ok = false; double power_w = 0, temp = 0, uclk = 0; u64 energy = 0, ppt = 0; std::vector<double> gfx; };
+struct Metrics { bool ok = false; double power_w = 0, temp = 0, uclk = 0; u64 energy = 0, ppt = 0, res[4] = {0, 0, 0, 0}; std::vector<double> gfx; };   // res: socket THM, VR THM, HBM THM, PROCHOT
 inline Metrics parse_metrics(const unsigned char* b, size_t n) {
   Metrics m; if (n < 8 || b[2] != 1 || b[3] != 9) return m;
   int cnt; memcpy(&cnt, b + 4, 4); size_t o = 8;
@@ -80,6 +82,10 @@ inline Metrics parse_metrics(const unsigned char* b, size_t n) {
     else if (id == A_SOCKET_POWER) m.power_w = (double)val(0);
     else if (id == A_ENERGY_ACC) m.energy = val(0);
     else if (id == A_PPT_RES) m.ppt = val(0);
+    else if (id == A_STHM_RES) m.res[0] = val(0);
+    else if (id == A_VRTHM_RES) m.res[1] = val(0);
+    else if (id == A_HBMTHM_RES) m.res[2] = val(0);
+    else if (id == A_PROCHOT_RES) m.res[3] = val(0);
     else if (id == A_UCLK) m.uclk = (double)val(0);
     else if (id == A_GFXCLK) { m.gfx.clear(); for (int k = 0; k < inst; k++) m.gfx.push_back((double)val(k)); }
     o += (size_t)sz * inst;
@@ -97,13 +103,14 @@ struct Smi {
   }
   void start(const std::string& p, int period_us = 1000) {
     path = p; th = std::thread([this, period_us] {
-      u64 last_ppt = ~0ull;
+      u64 last_ppt = ~0ull, last_res[4] = {~0ull, ~0ull, ~0ull, ~0ull};
       while (run) { Metrics m; Sample x{}; x.t = now();
         if (read(m)) {
           double mean = 0; for (double g : m.gfx) mean += g; if (!m.gfx.empty()) mean /= m.gfx.size();
           x.mhz = (unsigned)(mean + 0.5); x.mw = (unsigned)(m.power_w * 1000); x.temp = (unsigned)m.temp; x.memmhz = (unsigned)m.uclk;
           x.ppt = m.ppt; x.energy = m.energy; for (size_t k = 0; k < 8 && k < m.gfx.size(); k++) x.gfx[k] = (float)m.gfx[k];
           x.reasons = (last_ppt != ~0ull && m.ppt > last_ppt) ? 4ull : 0ull; last_ppt = m.ppt;
+          for (int k = 0; k < 4; k++) { if (last_res[k] != ~0ull && m.res[k] > last_res[k]) x.reasons |= 8ull << k; last_res[k] = m.res[k]; }
           std::lock_guard<std::mutex> l(mu); s.push_back(x); if (s.size() > 400000) s.erase(s.begin(), s.begin() + 200000);
         }
         std::this_thread::sleep_for(std::chrono::microseconds(period_us)); } });
@@ -111,12 +118,12 @@ struct Smi {
   void stop() { run = false; if (th.joinable()) th.join(); }
   void clear() { std::lock_guard<std::mutex> l(mu); s.clear(); }
   u64 energy_mj() { Metrics m; return read(m) ? (u64)(m.energy * ENERGY_UJ * 1e-3) : 0; }
-  struct Sum { double mhz_avg = 0, mhz_min = 0, mhz_max = 0, w_avg = 0, w_max = 0, temp = 0, share4 = 0; unsigned long long rsn_or = 0; int n = 0; };
+  struct Sum { double mhz_avg = 0, mhz_min = 0, mhz_max = 0, w_avg = 0, w_max = 0, temp = 0, share4 = 0, share_thm[4] = {0, 0, 0, 0}; unsigned long long rsn_or = 0; int n = 0; };
   Sum summary(double a, double b) {
-    std::lock_guard<std::mutex> l(mu); Sum r; r.mhz_min = 1e9; int n4 = 0;
+    std::lock_guard<std::mutex> l(mu); Sum r; r.mhz_min = 1e9; int n4 = 0, nt[4] = {0, 0, 0, 0};
     for (auto& x : s) if (x.t >= a && x.t <= b) { r.n++; r.mhz_avg += x.mhz; r.mhz_min = std::min(r.mhz_min, (double)x.mhz); r.mhz_max = std::max(r.mhz_max, (double)x.mhz);
-      r.w_avg += x.mw * 1e-3; r.w_max = std::max(r.w_max, x.mw * 1e-3); r.temp += x.temp; r.rsn_or |= x.reasons; n4 += (x.reasons & 0x4) ? 1 : 0; }
-    if (r.n) { r.mhz_avg /= r.n; r.w_avg /= r.n; r.temp /= r.n; r.share4 = (double)n4 / r.n; } else r.mhz_min = 0;
+      r.w_avg += x.mw * 1e-3; r.w_max = std::max(r.w_max, x.mw * 1e-3); r.temp += x.temp; r.rsn_or |= x.reasons; n4 += (x.reasons & 0x4) ? 1 : 0; for (int k = 0; k < 4; k++) nt[k] += (x.reasons & (8ull << k)) ? 1 : 0; }
+    if (r.n) { r.mhz_avg /= r.n; r.w_avg /= r.n; r.temp /= r.n; r.share4 = (double)n4 / r.n; for (int k = 0; k < 4; k++) r.share_thm[k] = (double)nt[k] / r.n; } else r.mhz_min = 0;
     return r;
   }
 };

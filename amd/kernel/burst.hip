@@ -17,8 +17,9 @@
 //     S LDS reads (ds_read_b128 over 48 KB), L reads of a 2 MB set (L2-resident in every XCD), N reads of a 64 MB set
 //     (above L2, inside the 256 MB Infinity Cache), P pointer chase (one dependent chain per wave over 2 GB),
 //     V GEMV on an 8 GB bf16 W (HBM), W GEMV on the first 2 MB of W (L2), X GEMV on the first 64 MB of W (Infinity Cache),
-//     U the V loop with CU-owned rows (no CU reads the rows of another), M medium MFMA on mk= CUs (spread over the XCDs) or
-//     on all running CUs of the XCDs in mdom=<d>.<d>.. .
+//     U the V loop with CU-owned rows (no CU reads the rows of another), M medium MFMA on mk= CUs (spread over the XCDs),
+//     on all running CUs of the XCDs in mdom=<d>.<d>.., or on the first c_d CUs (slots) of each XCD d with mper=<c0>.<c1>...<c7>.
+//   cuwin=<a>:<b> adds cu_win = [cu, xcd, slot, clock MHz, ruler FMA per us] of every running CU over a..b ms (bins inside it).
 // Output: one JSON row per trial on stdout (the keys of kernel/burst.cu, plus fl_b = FLOP per batch); binned traces (float32,
 //   [9 series][2 quantities][nbins]: XCD 0-7 + all CUs; clock MHz from clock64 / wall, ruler FMA per us) to <LM_OUT>/<LM_TAG>_<idx>.f32.
 #include <iostream>
@@ -285,7 +286,10 @@ int main() {
     const int nreq = (int)c.d("n", ncu); const std::vector<int> nc = spread(nreq, xl, per); int nA = 0; for (int x : nc) nA += x;
     // medium MFMA CUs: mk spread over the running XCDs, or every running CU of the XCDs in mdom=
     const int mk = (int)c.d("mk", 0); const std::string mdoms = c.s("mdom", ""); std::vector<int> mc(8, 0), mdl;
-    if (!mdoms.empty()) { if (mk) { fprintf(stderr, "mdom and mk together: %s\n", line.c_str()); return 1; }
+    const std::string mpers = c.s("mper", "");
+    if (!mpers.empty()) { if (mk || !mdoms.empty()) { fprintf(stderr, "mper with mk or mdom: %s\n", line.c_str()); return 1; }
+      std::stringstream ss(mpers); std::string t; int d = 0; while (std::getline(ss, t, '.') && d < 8) { mc[d] = std::min(atoi(t.c_str()), nc[d]); if (mc[d]) mdl.push_back(d); d++; } }
+    else if (!mdoms.empty()) { if (mk) { fprintf(stderr, "mdom and mk together: %s\n", line.c_str()); return 1; }
       std::stringstream ss(mdoms); std::string t; while (std::getline(ss, t, '.')) { const int d = atoi(t.c_str()); mdl.push_back(d); mc[d] = nc[d]; } }
     else if (mk) { std::vector<int> run; for (int d = 0; d < 8; d++) if (nc[d]) run.push_back(d); std::vector<int> m2 = spread(mk, run, per); for (int d = 0; d < 8; d++) mc[d] = std::min(m2[d], nc[d]); }
     Params p = P0; p.data = data_kind(dstr); p.sd = (float)c.d("sd", 0.02); p.nph = (int)ends.size();
@@ -372,8 +376,9 @@ int main() {
              p.total_ns * 1e-6, p.ring_ns * 1e-3, nrsp ? rsp / nrsp * 1e-3 : -1, rmin, p.rcap, bin_us, nbin, fn, FL_B);
     out = bb;
     snprintf(bb, sizeof bb, "\"t0_wall\":%.6f,", t0_wall); out += bb;
-    snprintf(bb, sizeof bb, "\"P_W_counter\":%.2f,\"nvml_mhz\":%.1f,\"w_avg\":%.2f,\"w_max\":%.2f,\"share4\":%.4f,\"reasons\":\"0x%llx\",\"temp\":%.1f,\"nsamp\":%d,",
-             Pj, sm.mhz_avg, sm.w_avg, sm.w_max, sm.share4, sm.rsn_or, sm.temp, sm.n);
+    snprintf(bb, sizeof bb, "\"P_W_counter\":%.2f,\"nvml_mhz\":%.1f,\"w_avg\":%.2f,\"w_max\":%.2f,\"share4\":%.4f,\"reasons\":\"0x%llx\",\"temp\":%.1f,\"nsamp\":%d,"
+             "\"share_sthm\":%.4f,\"share_vrthm\":%.4f,\"share_hbmthm\":%.4f,\"share_prochot\":%.4f,",
+             Pj, sm.mhz_avg, sm.w_avg, sm.w_max, sm.share4, sm.rsn_or, sm.temp, sm.n, sm.share_thm[0], sm.share_thm[1], sm.share_thm[2], sm.share_thm[3]);
     out += bb;
     std::vector<double> pst; for (int i = 0; i < p.nph; i++) pst.push_back((i ? ends[i - 1] : 0) * 1e-6);
     out += "\"ph_kind\":" + jarr(kinds, "%d") + ",\"ph_start_ms\":" + jarr(pst, "%.3f") + ",\"ph_batches\":" + jarr(pb, "%.0f") + ",\"ph_batches_2ms\":" + jarr(pb2, "%.0f") + ",\"ph_light\":" + jarr(plt, "%.0f") + ",\"mk\":" + std::to_string(mk) + ",\"med_sm\":" + jarr(mdsm, "%d");
@@ -381,6 +386,16 @@ int main() {
     { std::string ds = ",\"doms\":["; for (size_t d = 0; d < doms.size(); d++) ds += (d ? "," : "") + jarr(doms[d], "%d"); out += ds + "]"; }
     { std::string ms = ",\"m_batches_sm\":["; for (size_t i = 0; i < smb.size(); i++) { char q[48]; snprintf(q, sizeof q, "%s[%d,%.0f]", i ? "," : "", smb[i].first, smb[i].second); ms += q; } out += ms + "]"; }
     out += ",\"ph_edge0_us\":" + jarr(pe0, "%.1f") + ",\"ph_edge1_us\":" + jarr(pe1, "%.1f");
+    // cuwin=<a>:<b> (ms from the launch): per running CU, mean clock MHz (clock64 / wall) and ruler FMA per us in that window
+    { const std::string cw = c.s("cuwin", "");
+      if (!cw.empty()) { const double wa = atof(cw.c_str()) * 1e6, wb = atof(cw.substr(cw.find(':') + 1).c_str()) * 1e6;
+        std::string cs = ",\"cuwin_ms\":[" + std::to_string(wa * 1e-6) + "," + std::to_string(wb * 1e-6) + "],\"cu_win\":[";
+        bool first = true;
+        for (int b : act) { double C = 0, G = 0, F = 0;
+          for (int k = (int)(wa / bin_ns); k < nbin && (k + 1) * bin_ns <= wb; k++) { C += sc[(size_t)b * nbin + k]; G += sg[(size_t)b * nbin + k]; F += sf[(size_t)b * nbin + k]; }
+          char q[96]; snprintf(q, sizeof q, "%s[%d,%d,%d,%.1f,%.2f]", first ? "" : ",", (int)cu[2 * b], b % 8, b / 8, G > 0 ? C / G * 1e3 : -1.0, G > 0 ? F / G * 1e3 : -1.0);
+          cs += q; first = false; }
+        out += cs + "]"; } }
     out += ",\"tracer_sm\":" + jarr(trsm, "%d") + ",\"sm_a\":" + jarr(smA, "%d") + ",\"nomerge\":" + std::to_string((int)c.d("nomerge", 0));
     out += ",\"nv_t_ms\":" + jarr(nt, "%.2f") + ",\"nv_mhz\":" + jarr(nmhz, "%u") + ",\"nv_w\":" + jarr(nmw, "%u") + ",\"nv_temp\":" + jarr(ntemp, "%u") + ",\"nv_rsn\":" + jarr(nrsn, "%u") + ",\"nv_memmhz\":" + jarr(nmem, "%u");
     { std::string gs = ",\"nv_gfx_xcd\":["; for (int d = 0; d < 8; d++) gs += (d ? "," : "") + jarr(ngfx[d], "%.0f"); out += gs + "]"; }
