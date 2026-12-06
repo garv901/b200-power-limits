@@ -1,9 +1,10 @@
-# MI300X port (phase 1: single burst, CU count, work after a burst)
+# MI300X port (phase 1: single burst, CU count, work after a burst; phase 3: schedules)
 
 This directory ports the burst experiments of this repository to the AMD Instinct MI300X (gfx942, 304 CUs in 8 XCDs of 38 CUs, 750 W cap, 2100 MHz max shader clock).
 The kernel, harness and analysis follow the B200 code. The sections below list what had to change and the MI300X results.
 Phase 1 covers the single-burst sets (p1), the CU-count sets (l1), light work after a burst (l3) and GEMV after a burst (gv).
-The clock-domain test (`clock_domains.cu`) and the schedule kernel (`schedule.cu`) are not ported yet.
+Phase 3 ports the schedule kernel (`schedule.cu`): CU splits with a light co-runner (qk), order after a burst and time chunking (qc).
+The clock-domain test (`clock_domains.cu`, phase 2) is not ported yet.
 
 ## Results
 
@@ -13,8 +14,10 @@ The clock-domain test (`clock_domains.cu`) and the schedule kernel (`schedule.cu
 | `results/amd/thresholds_by_cu_count.md` | amd_l1 | `results/thresholds_by_sm_count.md` |
 | `results/amd/light_after_burst.md` | amd_l3 | `results/light_after_burst.md` |
 | `results/amd/gemv_after_burst.md` | amd_gv | `results/gemv_after_burst.md` |
+| `results/amd/schedule_corunner.md` | amd_qk (calibration amd_qs) | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
+| `results/amd/schedule_order_chunking.md` | amd_qc | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
 
-The result files use one GPU (job 582173 on the AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the same configs on two more GPUs.
+The result files use one GPU each: job 582173 for phase 1 and job 589175 for phase 3 (AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the phase-1 configs on two more GPUs.
 
 Main differences to B200:
 
@@ -25,17 +28,21 @@ Main differences to B200:
    Zero data is a no-cap control only at low CU counts.
 4. **Placement over XCDs matters.** 152 CUs on 4 XCDs run 17% slower than 152 CUs spread over 8 XCDs, at a lower clock that is not set by the package power. Odd XCDs run 7-85 MHz slower than even XCDs.
 5. **HBM streaming alone runs at a low clock** (1.0-1.25 GHz for an 8 GB GEMV or copy), with no cap involved.
+6. **Schedules: overlap helps, the cap levers do not.** A CU split with a memory-bound co-runner (copy, HBM / L2 / Infinity Cache GEMV) is 12-24 % faster than the sequence, but zero data gains more, so the gain is overlap, not a higher clock.
+   The B200 cap levers give nothing: FMA and pointer-chase co-runners (B200: +6-7 % cap part), order after a burst and time chunking are all within 1 %. A split by whole XCDs is worse than an even split.
 
 ## Files
 
 | Path | Contents |
 |---|---|
 | `kernel/burst.hip` | The burst kernel (port of `kernel/burst.cu`). Waves 0-3 issue MFMA, wave 4 is the ruler (FMA chain, logs the clock), waves 5-11 do light work. |
+| `kernel/schedule.hip` | The schedule kernel (port of `kernel/schedule.cu`): phases with per-CU quotas or shared pools, two CU groups (`nh=` evenly over the XCDs, or `hx=` whole XCDs), light kinds C, F, P and the GEMVs Y (HBM), Z (L2), X (Infinity Cache). |
 | `kernel/common_amd.h` | Host code (port of `kernel/common.cuh`): `gpu_metrics` sampler, device setup, CU identity, config parser. |
-| `harness/configs_amd.py` | The config sets `amd_smoke`, `amd_p1`, `amd_l1`, `amd_l3`, `amd_gv`. The seeds (2000-2060) give the configs of the jobs above. |
+| `harness/configs_amd.py` | The config sets `amd_smoke`, `amd_p1`, `amd_l1`, `amd_l3`, `amd_gv` (phase 1) and `amd_qs`, `amd_qk`, `amd_qc` (phase 3). The seeds (2000-2120) give the configs of the jobs above. |
 | `harness/job.sh`, `harness/run.sh` | Slurm entry (one runner per GPU of the node) and per-GPU runner. `RANK_OFFSET` shifts the config rank, so single-GPU jobs can run ranks 1-3. |
 | `analysis/smoke_amd.py` | Checks of the smoke set: placement, reset, MFMA speed, probe overhead, each light kind, `clock64` against the ruler. |
-| `analysis/amd_results.py` | Tables of the four result files (`p1`, `l1`, `l3`, `gv`). Uses `analysis/lmdata.py`. |
+| `analysis/amd_results.py` | Tables of the four phase-1 result files (`p1`, `l1`, `l3`, `gv`). Uses `analysis/lmdata.py`. |
+| `analysis/schedule_smoke_amd.py`, `analysis/schedule_amd.py` | Calibration check of `amd_qs`, and the tables of the two schedule result files (`qk`, `qc`). |
 
 `analysis/lmdata.py` has two small changes for AMD rows: the GPU key is `gpu_id` (host:uuid) when present, and the FLOP per batch is `fl_b` from the row. B200 rows load as before.
 
@@ -48,6 +55,7 @@ make amd && make amd-cfg
 mkdir -p logs
 sbatch -p mi3001x -N 1 -n 16 -t 00:30:00 -o logs/%j.out amd/harness/job.sh amd_smoke
 sbatch -p mi3001x -N 1 -n 16 -t 01:00:00 -o logs/%j.out amd/harness/job.sh amd_p1 amd_l1 amd_l3 amd_gv
+sbatch -p mi3001x -N 1 -n 16 -t 00:45:00 -o logs/%j.out amd/harness/job.sh amd_qk amd_qc
 ```
 
 Other clusters may need an account or QOS (`-A`, `-q`). On an 8-GPU node, `job.sh` runs ranks 0-7; the config files exist for ranks 0-3.
@@ -58,6 +66,7 @@ Analysis:
 ```
 cd analysis && LM_DATA=../data JOB_AMD_P1=<id> JOB_AMD_L1=<id> JOB_AMD_L3=<id> JOB_AMD_GV=<id> python ../amd/analysis/amd_results.py p1 l1 l3 gv
 cd analysis && LM_DATA=../data JOB_AMD_SMOKE=<id> python ../amd/analysis/smoke_amd.py
+cd analysis && LM_DATA=../data JOB_AMD_QK=<id> JOB_AMD_QC=<id> python ../amd/analysis/schedule_amd.py qk qc
 ```
 
 A set can take a comma-separated job list (for example `JOB_AMD_P1=582173,582174,582175,582176`); cells are then median [min, max] over GPUs.
@@ -87,3 +96,8 @@ L and W use a 2 MB working set (L2 is 4 MB per XCD). N and X are new: a 64 MB se
 
 **Cluster notes.** The `mi3001x` nodes of the AMD HPC Fund cluster hold one MI300X each and look like virtual machines (hostnames `k002-004-v<n>`); the GPU id in the rows is `host:uuid`.
 Two of the four jobs above ran on the same node, so jobs 582173-582176 cover three GPUs.
+
+**Schedule kernel.** `schedule.hip` keeps the block layout of `burst.hip` (waves 0-3 MFMA, wave 4 ruler, waves 5-11 light work) and the phase logic of `schedule.cu`
+(a phase ends at its per-CU quota or when its shared pool is empty; group 1 runs `patb`). AMD has no TMA, so the GEMVs use the direct load loops of `burst.hip`.
+New: `hx=` gives whole XCDs to group 0, and the X kind (64 MB GEMV in the Infinity Cache). Quota mode is slower than pool mode for Z (1.8x), F and P (1.2x) with no straggler CUs,
+so `HQ` / `Q100` come from the pool-mode rows of `amd_qs`, and the main sets use pools.

@@ -62,6 +62,64 @@ def amd_gv(seed):
     return rounds(it, 4, seed)
 
 
+# Schedule sets (build/amd/schedule, port of kernel/schedule.cu; results/schedule_*.md on B200). Work is fixed; the schedule is the knob.
+# HQ = MFMA wave batches per CU for ~600 ms at 304 CUs with random data. X100 = ~100 ms of light work X per CU on a rested GPU
+# (C copy MB r+w, F FMA units, P chase hops, Y / Z / X GEMV MB of W at 8 GB / 2 MB / 64 MB).
+# HQ_TRIAL / Q100_TRIAL are the guesses amd_qs ran with (job 585105). HQ / Q100 are measured there, from the pool-mode rows
+# (the main sets use pools; quota mode is slower for Z (171 against 97 ms), F (430/370) and P (49/41), with no straggler CUs).
+HQ_TRIAL = 1417000
+Q100_TRIAL = {'C': 1300.0, 'F': 800000, 'P': 700000, 'Y': 1280.0, 'Z': 3850.0, 'X': 3150.0}
+HQ = 1514000
+Q100 = {'C': 1280.0, 'F': 216000, 'P': 1700000, 'Y': 1240.0, 'Z': 3960.0, 'X': 1610.0}
+POOLI = {'C': 1, 'F': 2, 'P': 3, 'Y': 4, 'Z': 5, 'X': 6}
+def qpool(h=0, **x):   # pool=<H>:<C>:<F>:<P>:<Y>:<Z>:<X>
+    v = [h, 0, 0, 0, 0, 0, 0]
+    for k, q in x.items(): v[POOLI[k]] = q
+    return 'pool=' + ':'.join(f'{a:.0f}' if isinstance(a, float) else str(a) for a in v)
+# amd_qs: smoke + calibration. Light kinds alone (quota and pool), rate vs CU count, MFMA alone, and one row of each split shape.
+def amd_qs(seed):
+    it = [f'name=qs arm=H1 hr={hr} pat=Hq{HQ_TRIAL // 6} data=urand' for hr in ('none', 'tracer', 'all')] + [f'name=qs arm=H1 hr=none pat=Hq{HQ_TRIAL // 6} data=zero']
+    it += [f'name=qs arm={x}1 X={x} hr=none pat={x}q{Q100_TRIAL[x]} data=urand' for x in Q100_TRIAL]
+    it += [f'name=qs arm={x}p X={x} hr=none {qpool(**{x: Q100_TRIAL[x] * N})} pat={x}p data=urand' for x in Q100_TRIAL]
+    for n in (152, 248):
+        it += [f'name=qs arm={x}n{n} X={x} hr=none {qpool(**{x: Q100_TRIAL[x] * N})} nh={n} pat={x}p patb=G0.001 data=urand' for x in 'FYZ']
+        it.append(f'name=qs arm=Hn{n} hr=none {qpool(HQ_TRIAL * N // 6)} nh={n} pat=Hp patb=G0.001 data=urand')
+    pl = qpool(HQ_TRIAL * N // 6, F=Q100_TRIAL['F'] * N / 2)
+    it += [PAIR(f'name=qs arm=Ap-F X=F hr=none {pl} pat=Hp,Fp'), PAIR(f'name=qs arm=S200-F X=F hr=none {pl} nh=200 pat=Hp,Fp patb=Fp,Hp'),
+           PAIR(f'name=qs arm=H4-F X=F hr=none {pl} hx=0.1.2.3 pat=Hp,Fp patb=Fp,Hp'),
+           PAIR(f'name=qs arm=S200-Y X=Y hr=none {qpool(HQ_TRIAL * N // 6, Y=Q100_TRIAL["Y"] * N / 2)} nh=200 pat=Hp,Yp patb=Yp,Hp')]
+    return rounds(it, 2, seed)
+
+
+
+# amd_qk: CU split with a light co-runner X (as qk / qgk / qn on B200). Ap-X = all MFMA then all X (shared pools);
+#   S<n>-X = n CUs start on MFMA, 304-n on X, both drain both pools (the split balances itself); n is spread evenly over the XCDs.
+#   H4-X = the same with whole XCDs: XCDs 0-3 start on MFMA, 4-7 on X (new on MI300X: amd_l1 showed 4 XCDs run slower than 8).
+#   Pools: ~600 ms of MFMA and ~300 ms of X on 304 rested CUs. urand/zero pairs give the cap-attributable part.
+QK_POOL = {x: qpool(HQ * N, **{x: 3 * Q100[x] * N}) for x in 'FPCYZX'}
+def amd_qk(seed):
+    it = []
+    for x, pl in QK_POOL.items():
+        it.append(PAIR(f'name=qk arm=Ap-{x} X={x} hr=none {pl} pat=Hp,{x}p'))
+        for n in (152, 200, 248): it.append(PAIR(f'name=qk arm=S{n}-{x} X={x} hr=none {pl} nh={n} pat=Hp,{x}p patb={x}p,Hp'))
+        it.append(PAIR(f'name=qk arm=H4-{x} X={x} hr=none {pl} hx=0.1.2.3 pat=Hp,{x}p patb={x}p,Hp'))
+    return rounds(it, 5, seed)
+
+
+# amd_qc: order and time chunking, small controls (as qo / qgo and qt / qgt). amd_p1 / amd_gv show no hangover after a burst
+#   on MI300X, so both are expected near zero. O4-HCF / HFC and O4-HYZ / HZY = four ~100 ms MFMA bursts, each followed by
+#   ~100 ms of two light kinds in either order. A-X = all MFMA (~600 ms) then all X (~300 ms of pool-mode X); B10-X = the same work
+#   in 60 chunks. Quota mode (per-CU work); quota-mode Z / F are slower than the pool rates, so their phases run longer than 100 ms.
+def _cyc(n, hb, a, b): return ','.join(f'Hq{hb},{a},{b}' for _ in range(n))
+def amd_qc(seed):
+    q = {x: f'{x}q{Q100[x]}' for x in Q100}
+    arms = {'O4-HCF': _cyc(4, HQ // 6, q['C'], q['F']), 'O4-HFC': _cyc(4, HQ // 6, q['F'], q['C']),
+            'O4-HYZ': _cyc(4, HQ // 6, q['Y'], q['Z']), 'O4-HZY': _cyc(4, HQ // 6, q['Z'], q['Y'])}
+    for x in 'FZ':
+        arms[f'A-{x}'] = f'X={x} pat=Hq{HQ},{x}q{3 * Q100[x]}'
+        arms[f'B10-{x}'] = f'X={x} pat=60xHq{HQ // 60}:{x}q{3 * Q100[x] / 60:.2f}'
+    return rounds([PAIR(f'name=qc arm={a} hr=none {"" if "pat=" in p else "pat="}{p}') for a, p in arms.items()], 5, seed)
+
 # The ruler FMA on every CU (hr=all, the B200 default) costs 3 % of the MFMA speed on MI300X and lowers the clock by 3 %
 # (set amd_smoke: 733 vs 756 TFLOP/s, 1342 vs 1381 MHz), because the ruler wave shares a SIMD with an MFMA wave and adds power.
 # The main sets run it on the 8 tracer CUs only (hr=tracer); clock64 is still logged on every CU.
@@ -69,7 +127,8 @@ HR = ' hr=tracer'
 def _hr(fn): return lambda seed: [l.replace(' round=', HR + ' round=', 1) for l in fn(seed)]
 amd_p1, amd_l1, amd_l3, amd_gv = _hr(amd_p1), _hr(amd_l1), _hr(amd_l3), _hr(amd_gv)
 
-SETS = {'amd_smoke': (amd_smoke, 2000), 'amd_p1': (amd_p1, 2010), 'amd_l1': (amd_l1, 2040), 'amd_l3': (amd_l3, 2050), 'amd_gv': (amd_gv, 2060)}
+SETS = {'amd_smoke': (amd_smoke, 2000), 'amd_p1': (amd_p1, 2010), 'amd_l1': (amd_l1, 2040), 'amd_l3': (amd_l3, 2050), 'amd_gv': (amd_gv, 2060),
+        'amd_qs': (amd_qs, 2100), 'amd_qk': (amd_qk, 2110), 'amd_qc': (amd_qc, 2120)}
 
 if __name__ == '__main__':
     os.makedirs(D, exist_ok=True)

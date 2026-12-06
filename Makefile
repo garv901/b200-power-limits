@@ -50,7 +50,11 @@ build/amd/burst: amd/kernel/burst.hip amd/kernel/common_amd.h
 	@mkdir -p build/amd
 	$(HIPCC) $(AMD_ARCH) -O3 -std=c++17 -Iamd/kernel -o $@ amd/kernel/burst.hip
 
-amd: build/amd/burst
+build/amd/schedule: amd/kernel/schedule.hip amd/kernel/common_amd.h
+	@mkdir -p build/amd
+	$(HIPCC) $(AMD_ARCH) -O3 -std=c++17 -Iamd/kernel -o $@ amd/kernel/schedule.hip
+
+amd: build/amd/burst build/amd/schedule
 
 amd-cfg:
 	python3 amd/harness/configs_amd.py
