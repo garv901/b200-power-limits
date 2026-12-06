@@ -19,7 +19,7 @@ Phase 2 ports the clock-domain tests (dom2 and cdx): one CU or one XCD of MFMA (
 | `results/amd/schedule_corunner.md` | amd_qk (calibration amd_qs) | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
 | `results/amd/schedule_order_chunking.md` | amd_qc | `results/schedule_light_corunner.md`, `results/schedule_gemv.md` |
 
-The result files use job 582173 (one GPU) for phase 1 and jobs 596089, 596120, 596121 (three GPUs) and 596150-596151 for phase 2, jobs 589175 and 596051-596053 for phase 3 (two GPUs; AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the phase-1 configs on two more GPUs.
+The result files use job 582173 (one GPU) for phase 1, jobs 596089, 596120, 596121 (three GPUs) and 596150-596151 for phase 2, and jobs 589175, 596051-596053, 596084 and 596085 for phase 3 (four GPUs; AMD HPC Fund cluster, partition `mi3001x`). Jobs 582174-582176 ran the phase-1 configs on two more GPUs.
 
 Main differences to B200:
 
