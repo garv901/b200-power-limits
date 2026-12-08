@@ -32,7 +32,9 @@
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); exit(1); } } while (0)
 #define NK(x) do { nvmlReturn_t r_ = (x); if (r_ != NVML_SUCCESS) { fprintf(stderr, "%s:%d nvml %s\n", __FILE__, __LINE__, nvmlErrorString(r_)); } } while (0)
 
-struct Pat { const char *name; uint32_t A, B; int k; int rmode; };
+struct Pat { const char *name; uint32_t A, B; int k; int rmode; int lanes; int prm; };
+// lanes > 0: only the first `lanes` bytes of each 32 B sector take the A/B alternation (the rest stay A);
+// lanes < 0: only bytes at positions that are multiples of -lanes within the sector. prm: parameter of rmode 11/12.
 // rmode 9: the same bf16 N(0,0.02) values as rmode 8, stored as byte planes: in each 4 KiB block the first 2 KiB hold the high bytes
 //   (sign + 7 exponent bits) of 2048 values and the last 2 KiB their low bytes. Same information, fewer toggles in the high plane.
 // rmode 10: same split with 32-byte granularity (16 high bytes, 16 low bytes per 32-byte group of 16 values).
@@ -45,6 +47,18 @@ static const Pat PATS[] = {
   {"r50", 0, 0, 30, 1}, {"r25", 0, 0, 30, 2}, {"r75", 0, 0, 30, 3}, {"r12", 0, 0, 30, 4}, {"r88", 0, 0, 30, 5},
   {"r06", 0, 0, 30, 6}, {"r94", 0, 0, 30, 7}, {"bf16n", 0, 0, 30, 8},
   {"bf16bp", 0, 0, 30, 9}, {"bf16bp32", 0, 0, 30, 10},
+  // E2: flip the low k bits of every byte at each 32 B sector boundary (fkK), and the same masks held constant (ckK)
+  {"fk1", 0, 0x01010101u, 5, 0}, {"fk2", 0, 0x03030303u, 5, 0}, {"fk3", 0, 0x07070707u, 5, 0}, {"fk4", 0, 0x0F0F0F0Fu, 5, 0},
+  {"fk5", 0, 0x1F1F1F1Fu, 5, 0}, {"fk6", 0, 0x3F3F3F3Fu, 5, 0}, {"fk7", 0, 0x7F7F7F7Fu, 5, 0}, {"fk8", 0, 0xFFFFFFFFu, 5, 0},
+  {"ck1", 0x01010101u, 0x01010101u, 30, 0}, {"ck2", 0x03030303u, 0x03030303u, 30, 0}, {"ck3", 0x07070707u, 0x07070707u, 30, 0},
+  {"ck4", 0x0F0F0F0Fu, 0x0F0F0F0Fu, 30, 0}, {"ck5", 0x1F1F1F1Fu, 0x1F1F1F1Fu, 30, 0}, {"ck6", 0x3F3F3F3Fu, 0x3F3F3F3Fu, 30, 0},
+  {"ck7", 0x7F7F7F7Fu, 0x7F7F7F7Fu, 30, 0}, {"ck8", 0xFFFFFFFFu, 0xFFFFFFFFu, 30, 0},
+  // E2: all 8 bits flip at the sector boundary, but only in some byte lanes of the 32 B sector
+  {"ln1", 0, ~0u, 5, 0, 1}, {"ln4", 0, ~0u, 5, 0, 4}, {"ln8", 0, ~0u, 5, 0, 8}, {"ln16", 0, ~0u, 5, 0, 16},
+  {"ln8s", 0, ~0u, 5, 0, -4}, {"ln16s", 0, ~0u, 5, 0, -2},
+  // E3: set compressibility. zlNN: NN % of 128 B lines all zero, the rest random; lbN: every byte random in its low N bits
+  {"zl25", 0, 0, 30, 11, 0, 25}, {"zl50", 0, 0, 30, 11, 0, 50}, {"zl75", 0, 0, 30, 11, 0, 75}, {"zl90", 0, 0, 30, 11, 0, 90},
+  {"lb1", 0, 0, 30, 12, 0, 1}, {"lb2", 0, 0, 30, 12, 0, 2}, {"lb4", 0, 0, 30, 12, 0, 4}, {"lb6", 0, 0, 30, 12, 0, 6},
 };
 static const int NPAT = sizeof(PATS) / sizeof(PATS[0]);
 
@@ -61,6 +75,11 @@ __device__ inline uint32_t bf16n(uint64_t i, int half) {
 __global__ void fill(uint32_t *p, uint64_t nw, Pat P, uint32_t salt) {
   for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < nw; i += (uint64_t)gridDim.x * blockDim.x) {
     uint32_t base = (((i * 4) >> P.k) & 1) ? P.B : P.A, r = 0;
+    if (P.lanes) {
+      uint32_t m = 0;
+      for (int q = 0; q < 4; q++) { int pos = (int)((i * 4 + q) & 31); bool on = P.lanes > 0 ? pos < P.lanes : (pos % (-P.lanes)) == 0; if (on) m |= 0xFFu << (8 * q); }
+      base = P.A ^ ((base ^ P.A) & m);
+    }
     uint64_t j = i + ((uint64_t)salt << 40);
     switch (P.rmode) {
       case 1: r = hsh(j, 1); break;
@@ -78,6 +97,8 @@ __global__ void fill(uint32_t *p, uint64_t nw, Pat P, uint32_t salt) {
         for (int q = 0; q < 4; q++) { uint64_t v = v0 + q; uint64_t jj = v / 2 + ((uint64_t)salt << 40); uint32_t x = bf16n(jj, (int)(v & 1));
           w |= ((hi ? (x >> 8) : x) & 0xFFu) << (8 * q); }
         r = w; break; }
+      case 11: r = (hsh(((i * 4) >> 7) + ((uint64_t)salt << 40), 7) % 100 < (uint32_t)P.prm) ? 0u : hsh(j, 1); break;
+      case 12: r = hsh(j, 1) & (((1u << P.prm) - 1u) * 0x01010101u); break;
     }
     p[i] = base ^ r;
   }
@@ -161,8 +182,19 @@ int main(int argc, char **argv) {
   CK(cudaFree(0));
   if (comp) { a = (uint32_t *)comp_alloc(NB); b = (uint32_t *)comp_alloc(NB); } else { CK(cudaMalloc(&a, NB)); CK(cudaMalloc(&b, NB)); } CK(cudaMalloc(&s, NS)); CK(cudaMalloc(&sink, 64)); CK(cudaMallocHost(&hp, NH));
   cudaStream_t st; CK(cudaStreamCreate(&st));
+  // E6: ops p2pw (cudaMemcpyPeer to GPU 1) and p2pr (kernel on GPU 0 reads GPU 1 memory over NVLink) need a second visible GPU
+  uint32_t *pb = nullptr; nvmlDevice_t H2 = nullptr; bool p2p = false;
+  for (auto &o : ops) if (o.rfind("p2p", 0) == 0) p2p = true;
+  if (p2p) {
+    int nd = 0; CK(cudaGetDeviceCount(&nd)); if (nd < 2) { fprintf(stderr, "p2p needs 2 visible GPUs\n"); return 3; }
+    int can = 0; CK(cudaDeviceCanAccessPeer(&can, 0, 1)); fprintf(stderr, "peer access 0->1: %d\n", can);
+    char bus2[32]; CK(cudaDeviceGetPCIBusId(bus2, sizeof bus2, 1)); NK(nvmlDeviceGetHandleByPciBusId_v2(bus2, &H2));
+    CK(cudaSetDevice(1)); CK(cudaMalloc(&pb, NB)); CK(cudaDeviceEnablePeerAccess(0, 0));
+    CK(cudaSetDevice(0)); CK(cudaDeviceEnablePeerAccess(1, 0));
+    fprintf(stderr, "p2p peer bus %s\n", bus2);
+  }
   FILE *fo = fopen(argv[1], "w");
-  fprintf(fo, "bus,pass,op,pat,ones_frac,tog_lag4,tog_lag32,tog_lag64,sec,gbps,board_w,pg_w,pm_w,pm_sd,tg,tm,sm_mhz,mem_mhz,reasons,n\n");
+  fprintf(fo, "bus,pass,op,pat,ones_frac,tog_lag4,tog_lag32,tog_lag64,sec,gbps,board_w,pg_w,pm_w,pm_sd,tg,tm,sm_mhz,mem_mhz,reasons,n,peer_w\n");
   std::thread th(sampler);
   int grid = sms * 4, blk = 1024;
 
@@ -184,7 +216,8 @@ int main(int argc, char **argv) {
     // fill: every buffer the op touches gets the pattern (salts differ so src/dst/l2 sources are independent random draws)
     fill<<<sms * 8, 512>>>(a, NB / 4, P, 1); fill<<<sms * 8, 512>>>(s, NS / 4, P, 2);
     if (op == "copy" || op == "h2d") fill<<<sms * 8, 512>>>(b, NB / 4, P, 3);   // dst starts with the same pattern too
-    CK(cudaDeviceSynchronize()); stats(a, st4);
+    if (op.rfind("p2p", 0) == 0) { CK(cudaDeviceSynchronize()); CK(cudaSetDevice(1)); fill<<<sms * 8, 512>>>(pb, NB / 4, P, 4); CK(cudaDeviceSynchronize()); CK(cudaSetDevice(0)); }
+    CK(cudaDeviceSynchronize()); stats(op == "p2pr" ? pb : a, st4);
     if (op == "h2d") { CK(cudaMemcpy(hp, a, NH, cudaMemcpyDeviceToHost)); }
     uint64_t bytes_per = 0;
     auto launch = [&]() {
@@ -194,14 +227,19 @@ int main(int argc, char **argv) {
       else if (op == "readl2") { for (int r = 0; r < 32; r++) rd<<<grid, blk, 0, st>>>((const uint4 *)s, NS / 16, sink, 0x9e3779b9u); bytes_per = NS * 32; }
       else if (op == "h2d") { CK(cudaMemcpyAsync(b, hp, NH, cudaMemcpyHostToDevice, st)); bytes_per = NH; }
       else if (op == "d2h") { CK(cudaMemcpyAsync(hp, a, NH, cudaMemcpyDeviceToHost, st)); bytes_per = NH; }
+      else if (op == "p2pw") { CK(cudaMemcpyPeerAsync(pb, 1, a, 0, NB, st)); bytes_per = NB; }
+      else if (op == "p2pr") { rd<<<grid, blk, 0, st>>>((const uint4 *)pb, NB / 16, sink, 0x9e3779b9u); bytes_per = NB; }
+      else { fprintf(stderr, "unknown op %s\n", op.c_str()); exit(2); }
     };
+    // E3: ONESHOT=1 runs each op once (for ncu counters), no timing loop
+    if (getenv("ONESHOT") && atoi(getenv("ONESHOT"))) { launch(); CK(cudaStreamSynchronize(st)); printf("oneshot %s %s ones=%.3f tog32=%.3f\n", op.c_str(), P.name, st4[0], st4[2]); fflush(stdout); return; }
     // warm-up phase
     double t0 = now(); while (now() - t0 < WARM) { launch(); CK(cudaStreamSynchronize(st)); }
-    unsigned long long e0, e1; nvmlDeviceGetTotalEnergyConsumption(H, &e0);
+    unsigned long long e0, e1, f0 = 0, f1 = 0; nvmlDeviceGetTotalEnergyConsumption(H, &e0); if (H2) nvmlDeviceGetTotalEnergyConsumption(H2, &f0);
     g_samp.clear(); g_samp.reserve(4096); g_run = true;
     double t1 = now(); uint64_t moved = 0; int it = 0;
     while (now() - t1 < SEC - WARM) { launch(); moved += bytes_per; if (++it % 4 == 0) CK(cudaStreamSynchronize(st)); }
-    CK(cudaStreamSynchronize(st)); double t2 = now(); g_run = false; nvmlDeviceGetTotalEnergyConsumption(H, &e1);
+    CK(cudaStreamSynchronize(st)); double t2 = now(); g_run = false; nvmlDeviceGetTotalEnergyConsumption(H, &e1); if (H2) nvmlDeviceGetTotalEnergyConsumption(H2, &f1);
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     double pg = 0, pm = 0, pm2 = 0, tg = 0, tm = 0, sm = 0, mem = 0; unsigned long long rs = 0; int n = 0;
     for (auto &x : g_samp) { pg += x.pg; pm += x.pm; pm2 += x.pm * x.pm; tg += x.tg; tm += x.tm; sm += x.sm; mem += x.mem; rs |= x.reasons; n++; }
@@ -210,9 +248,9 @@ int main(int argc, char **argv) {
       for (auto &x : g_samp) fprintf(tf, "%d,%s,%s,%.4f,%.1f,%.1f,%d,%d,%u,%u,0x%llx\n", pass, op.c_str(), P.name, x.t, x.pg, x.pm, x.tg, x.tm, x.sm, x.mem, x.reasons);
       fflush(tf); }
     double dt = t2 - t1, pmm = pm / n;
-    fprintf(fo, "%s,%d,%s,%s,%.4f,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,0x%llx,%d\n", bus, pass, op.c_str(), P.name,
+    fprintf(fo, "%s,%d,%s,%s,%.4f,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,0x%llx,%d,%.2f\n", bus, pass, op.c_str(), P.name,
             st4[0], st4[1], st4[2], st4[3], dt, moved / dt / 1e9, (e1 - e0) / 1000.0 / dt, pg / n, pmm, sqrt(std::max(0.0, pm2 / n - pmm * pmm)),
-            tg / n, tm / n, sm / n, mem / n, rs, n);
+            tg / n, tm / n, sm / n, mem / n, rs, n, H2 ? (f1 - f0) / 1000.0 / dt : -1.0);
     fflush(fo);
     printf("%d %-6s %-8s ones=%.3f tog4=%.3f  %7.1f GB/s  board %6.1f W  mem %6.1f W  Tg %.1f Tm %.1f\n", pass, op.c_str(), P.name, st4[0], st4[1],
            moved / dt / 1e9, (e1 - e0) / 1000.0 / dt, pmm, tg / n, tm / n);
@@ -224,17 +262,18 @@ int main(int argc, char **argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds((int)(1000 * (SEC - WARM)))); g_run = false; double t2 = now();
     nvmlDeviceGetTotalEnergyConsumption(H, &e1); std::this_thread::sleep_for(std::chrono::milliseconds(15));
     double pm = 0, pg = 0, tg = 0, tm = 0; int n = 0; for (auto &x : g_samp) { pm += x.pm; pg += x.pg; tg += x.tg; tm += x.tm; n++; } if (!n) n = 1;
-    fprintf(fo, "%s,%d,idle,none,0,0,0,0,%.3f,0,%.2f,%.2f,%.2f,0,%.2f,%.2f,0,0,0x0,%d\n", bus, pass, t2 - t1, (e1 - e0) / 1000.0 / (t2 - t1), pg / n, pm / n, tg / n, tm / n, n);
+    fprintf(fo, "%s,%d,idle,none,0,0,0,0,%.3f,0,%.2f,%.2f,%.2f,0,%.2f,%.2f,0,0,0x0,%d,-1\n", bus, pass, t2 - t1, (e1 - e0) / 1000.0 / (t2 - t1), pg / n, pm / n, tg / n, tm / n, n);
     printf("%d idle board %.1f W mem %.1f W\n", pass, (e1 - e0) / 1000.0 / (t2 - t1), pm / n); fflush(fo);
   };
+  bool noidle = getenv("NOIDLE") && atoi(getenv("NOIDLE"));   // E8: long cells without the idle windows
   for (int pass = 0; pass < PASSES; pass++) {
-    idle(pass);
+    if (!noidle) idle(pass);
     std::vector<std::pair<std::string, int>> cells;
     for (auto &op : ops) for (int pi : pats) cells.push_back({op, pi});
     if (pass % 2) std::reverse(cells.begin(), cells.end());
     for (auto &c : cells) run_cell(pass, c.first, c.second);
   }
-  idle(PASSES);
+  if (!noidle) idle(PASSES);
   g_quit = true; th.join(); fclose(fo);
   printf("done\n");
   return 0;
