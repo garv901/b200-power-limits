@@ -25,7 +25,7 @@ Rules: submit with -p priority when it starts now, else main; skip bus 00000000:
 | E1 | 28419 (+ base 28410/28411) | done: every base result holds on 5 boards | results/toggle_e1.md |
 | E2 | 28421 | done: GPU-side power follows a DBI wire count, HBM rail does not | results/toggle_e2.md |
 | E3 | 28421 | done: fixed compression steps per 128 B line; HBM rail follows physical bytes | results/toggle_e3.md |
-| E4 | see result file | fork agent; in progress | results/toggle_e4.md |
+| E4 | 28422, 28423 | done: real weights cost like random (+250 W bf16, on the cap, tokens/s unchanged); random fill within 1 pt of real for co-location | results/toggle_e4.md |
 | E5 | 28420 | done: L2-to-SM delivery is the biggest share (>= 40 %); HBM chips +60-70 W; registers ~0 | results/toggle_e5.md |
 | E6 | 28421 | done: NVLink data-dependent, mostly the HBM ends | results/toggle_e6.md |
 | E7 | CPU only | done: null (reordering changes toggles < 0.1 %); GPU step skipped | results/toggle_e7.md |
