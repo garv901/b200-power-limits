@@ -6,3 +6,6 @@ data/clock_domains/*
 !data/clock_domains/README.md
 logs/
 __pycache__/
+toggle/bitpat
+toggle/bitpat[0-9]*
+toggle/build/
