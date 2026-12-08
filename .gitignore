@@ -9,3 +9,6 @@ __pycache__/
 toggle/bitpat
 toggle/bitpat[0-9]*
 toggle/build/
+toggle/e5/e5
+toggle/e4/gemv
+toggle/e4/schedule_w
