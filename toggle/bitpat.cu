@@ -7,6 +7,7 @@
 //   copy   HBM -> HBM copy (8 GiB src -> 8 GiB dst)
 //   readl2 stream-read the 24 MiB source again and again (L2 hits, no HBM)
 //   h2d    pinned host -> device copies over PCIe (1 GiB), d2h the reverse
+//   pf, smem, dsmem: D1 paths (HBM -> L2 only; SM-local shared memory; partner SM's shared memory), see the kernels
 // Patterns are 32-bit words w(i) = base(i) ^ rnd(i):
 //   base(i) = A or B, alternating every 2^k bytes; rnd(i) = random bits with P(bit=1) = p (p and 1-p have the same
 //   toggle rate 2p(1-p) but opposite 1-counts), or 0.
@@ -32,7 +33,10 @@
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); exit(1); } } while (0)
 #define NK(x) do { nvmlReturn_t r_ = (x); if (r_ != NVML_SUCCESS) { fprintf(stderr, "%s:%d nvml %s\n", __FILE__, __LINE__, nvmlErrorString(r_)); } } while (0)
 
-struct Pat { const char *name; uint32_t A, B; int k; int rmode; int lanes; int prm; };
+struct Pat { const char *name; uint32_t A, B; int k; int rmode; int lanes; int prm; int inv; };
+// inv = 1 (D1, software-inversion bound): after the fill, each byte is inverted when more than 4 of its bits differ from the
+//   same byte of the previous 32 B sector (as stored), so at most 4 bits per byte flip between sectors. No flags are kept:
+//   this is the free upper bound of a software DBI code, not a usable encoding.
 // lanes > 0: only the first `lanes` bytes of each 32 B sector take the A/B alternation (the rest stay A);
 // lanes < 0: only bytes at positions that are multiples of -lanes within the sector. prm: parameter of rmode 11/12.
 // rmode 9: the same bf16 N(0,0.02) values as rmode 8, stored as byte planes: in each 4 KiB block the first 2 KiB hold the high bytes
@@ -56,6 +60,8 @@ static const Pat PATS[] = {
   // E2: all 8 bits flip at the sector boundary, but only in some byte lanes of the 32 B sector
   {"ln1", 0, ~0u, 5, 0, 1}, {"ln4", 0, ~0u, 5, 0, 4}, {"ln8", 0, ~0u, 5, 0, 8}, {"ln16", 0, ~0u, 5, 0, 16},
   {"ln8s", 0, ~0u, 5, 0, -4}, {"ln16s", 0, ~0u, 5, 0, -2},
+  // D1: random and bf16 data after free software inversion (inv = 1)
+  {"r50i", 0, 0, 30, 1, 0, 0, 1}, {"bf16i", 0, 0, 30, 8, 0, 0, 1},
   // E3: set compressibility. zlNN: NN % of 128 B lines all zero, the rest random; lbN: every byte random in its low N bits
   {"zl25", 0, 0, 30, 11, 0, 25}, {"zl50", 0, 0, 30, 11, 0, 50}, {"zl75", 0, 0, 30, 11, 0, 75}, {"zl90", 0, 0, 30, 11, 0, 90},
   {"lb1", 0, 0, 30, 12, 0, 1}, {"lb2", 0, 0, 30, 12, 0, 2}, {"lb4", 0, 0, 30, 12, 0, 4}, {"lb6", 0, 0, 30, 12, 0, 6},
@@ -103,6 +109,20 @@ __global__ void fill(uint32_t *p, uint64_t nw, Pat P, uint32_t salt) {
     p[i] = base ^ r;
   }
 }
+// inv: thread = (chunk of 4096 sectors, byte lane); walks its chunk in address order (32 threads of a warp = 32 lanes
+// of the same sector, so accesses coalesce). The first sector of each chunk is left as is.
+__global__ void binv(uint8_t *p, uint64_t nbytes) {
+  const uint64_t CS = 4096; uint64_t nsec = nbytes / 32, nch = (nsec + CS - 1) / CS;
+  for (uint64_t t = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; t < nch * 32; t += (uint64_t)gridDim.x * blockDim.x) {
+    uint64_t c = t / 32, L = t % 32, s0 = c * CS, s1 = min(nsec, s0 + CS);
+    uint8_t prev = p[s0 * 32 + L];
+    for (uint64_t q = s0 + 1; q < s1; q++) {
+      uint8_t v = p[q * 32 + L];
+      if (__popc((uint32_t)(uint8_t)(v ^ prev)) > 4) v = (uint8_t)~v;
+      p[q * 32 + L] = v; prev = v;
+    }
+  }
+}
 __global__ void rd(const uint4 *__restrict__ p, uint64_t n, uint32_t *sink, uint32_t magic) {
   uint32_t acc = 0;
   for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n; i += (uint64_t)gridDim.x * blockDim.x) {
@@ -118,6 +138,52 @@ __global__ void cp(uint4 *__restrict__ d, const uint4 *__restrict__ s, uint64_t 
   for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n; i += (uint64_t)gridDim.x * blockDim.x)
     __stcs(d + i, __ldcs(s + i));
 }
+
+// D1 (where is the DBI-like coding?): three paths that skip parts of the HBM read path.
+// pf: HBM -> L2 only (cp.async.bulk.prefetch.L2 of 64 KiB per warp, paced by one 16 B load; from toggle/e5). The SMs
+//     receive almost nothing, so the HBM link and L2 fill are measured without the L2 -> SM crossbar.
+__global__ void pf(const char *__restrict__ p, uint64_t nbytes, uint32_t *sink, uint32_t magic) {
+  const uint32_t CH = 65536; uint64_t nch = nbytes / CH; uint32_t acc = 0;
+  uint64_t w = (blockIdx.x * (uint64_t)blockDim.x + threadIdx.x) / 32, nw = (uint64_t)gridDim.x * blockDim.x / 32;
+  int lane = threadIdx.x & 31;
+  for (uint64_t c = w; c < nch; c += nw) {
+    const char *a = p + c * CH;
+    if (lane == 0) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a), "r"(CH) : "memory");
+    __syncwarp();
+    if (lane == 0) { uint4 v = __ldcs((const uint4 *)(a + CH - 16)); acc ^= v.x ^ v.w; }
+  }
+  if (acc == magic) sink[0] = acc;
+}
+// smem / dsmem: each block copies a 32 KiB slice of the L2-resident source into shared memory once, then reads it again
+// and again (smem: its own; dsmem: the partner block's in a 2-block cluster, over the SM-to-SM network). Each step the
+// warp's 512 B window moves by 32 B on odd steps, so the 16 B a thread receives alternates between the two kinds of
+// 32 B sector (a bank always serves the same address mod 128, so without the shift no wire would see a toggle).
+#define SMB 32768
+#define SMR 256
+__device__ __forceinline__ void smem_body(const uint4 *__restrict__ src, uint64_t nsrc, uint32_t *sink, uint32_t magic, bool remote) {
+  __shared__ __align__(16) uint4 t[SMB / 16];
+  const int N = SMB / 16;
+  uint64_t off = ((uint64_t)blockIdx.x * N) % (nsrc - N);
+  for (int i = threadIdx.x; i < N; i += blockDim.x) t[i] = src[off + i];
+  uint32_t base = (uint32_t)__cvta_generic_to_shared(t);
+  if (remote) {
+    asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    uint32_t rk; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rk));
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(base) : "r"(base), "r"(rk ^ 1u));
+  } else __syncthreads();
+  uint32_t acc = 0;
+  for (int j = 0; j < SMR * 2; j++) {
+    int idx = (threadIdx.x + j * blockDim.x + 2 * (j & 1)) & (N - 1);
+    uint32_t a = base + idx * 16, x, y, z, w;
+    if (remote) asm volatile("ld.shared::cluster.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(a));
+    else asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(a));
+    acc ^= x ^ y ^ z ^ w;
+  }
+  if (remote) asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
+  if (acc == magic) sink[0] = acc;
+}
+__global__ void __launch_bounds__(1024) smem_rd(const uint4 *__restrict__ s, uint64_t n, uint32_t *sink, uint32_t magic) { smem_body(s, n, sink, magic, false); }
+__global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(1024) dsmem_rd(const uint4 *__restrict__ s, uint64_t n, uint32_t *sink, uint32_t magic) { smem_body(s, n, sink, magic, true); }
 
 // ---------- NVML sampler ----------
 struct Sample { double t; double pg, pm; int tg, tm; unsigned sm, mem; unsigned long long reasons; };
@@ -214,9 +280,10 @@ int main(int argc, char **argv) {
   auto run_cell = [&](int pass, const std::string &op, int pi) {
     const Pat &P = PATS[pi]; double st4[4];
     // fill: every buffer the op touches gets the pattern (salts differ so src/dst/l2 sources are independent random draws)
-    fill<<<sms * 8, 512>>>(a, NB / 4, P, 1); fill<<<sms * 8, 512>>>(s, NS / 4, P, 2);
-    if (op == "copy" || op == "h2d") fill<<<sms * 8, 512>>>(b, NB / 4, P, 3);   // dst starts with the same pattern too
-    if (op.rfind("p2p", 0) == 0) { CK(cudaDeviceSynchronize()); CK(cudaSetDevice(1)); fill<<<sms * 8, 512>>>(pb, NB / 4, P, 4); CK(cudaDeviceSynchronize()); CK(cudaSetDevice(0)); }
+    auto fl = [&](uint32_t *q, uint64_t nb, uint32_t salt) { fill<<<sms * 8, 512>>>(q, nb / 4, P, salt); if (P.inv) binv<<<sms * 8, 512>>>((uint8_t *)q, nb); };
+    fl(a, NB, 1); fl(s, NS, 2);
+    if (op == "copy" || op == "h2d") fl(b, NB, 3);   // dst starts with the same pattern too
+    if (op.rfind("p2p", 0) == 0) { CK(cudaDeviceSynchronize()); CK(cudaSetDevice(1)); fl(pb, NB, 4); CK(cudaDeviceSynchronize()); CK(cudaSetDevice(0)); }
     CK(cudaDeviceSynchronize()); stats(op == "p2pr" ? pb : a, st4);
     if (op == "h2d") { CK(cudaMemcpy(hp, a, NH, cudaMemcpyDeviceToHost)); }
     uint64_t bytes_per = 0;
@@ -228,6 +295,9 @@ int main(int argc, char **argv) {
       else if (op == "h2d") { CK(cudaMemcpyAsync(b, hp, NH, cudaMemcpyHostToDevice, st)); bytes_per = NH; }
       else if (op == "d2h") { CK(cudaMemcpyAsync(hp, a, NH, cudaMemcpyDeviceToHost, st)); bytes_per = NH; }
       else if (op == "p2pw") { CK(cudaMemcpyPeerAsync(pb, 1, a, 0, NB, st)); bytes_per = NB; }
+      else if (op == "pf") { pf<<<grid, blk, 0, st>>>((const char *)a, NB, sink, 0x9e3779b9u); bytes_per = NB; }   // gbps not DRAM bytes (E5: ~28 %)
+      else if (op == "smem") { smem_rd<<<sms * 2, 1024, 0, st>>>((const uint4 *)s, NS / 16, sink, 0x9e3779b9u); bytes_per = (uint64_t)sms * 2 * SMB * SMR * 2; }
+      else if (op == "dsmem") { dsmem_rd<<<sms * 2, 1024, 0, st>>>((const uint4 *)s, NS / 16, sink, 0x9e3779b9u); bytes_per = (uint64_t)sms * 2 * SMB * SMR * 2; }
       else if (op == "p2pr") { rd<<<grid, blk, 0, st>>>((const uint4 *)pb, NB / 16, sink, 0x9e3779b9u); bytes_per = NB; }
       else { fprintf(stderr, "unknown op %s\n", op.c_str()); exit(2); }
     };
