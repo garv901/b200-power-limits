@@ -19,7 +19,12 @@ for op in PATHS:
     if not os.path.exists(f): continue
     d = defaultdict(list)
     for r in csv.DictReader(open(f)):
-        if r['op'] == 'idle' or float(r['board_w']) > 1100: continue   # > 1100 W: NVML glitch sample (results/toggle_e2.md)
+        # NVML glitches: board > 1100 W (impossible under the cap), or energy-counter power far from the mean of the 10 ms
+        # samples in the same window (seen with a stalled sampler, n << 290). At the cap the two differ by up to ~30 W normally.
+        if r['op'] == 'idle': continue
+        dd = abs(float(r['board_w']) - float(r['pg_w']))
+        if float(r['board_w']) > 1100 or dd > 60 or (dd > 25 and int(r['n']) < 230):
+            print(f'dropped glitch row: {op} pass {r["pass"]} {r["pat"]} board {r["board_w"]} sampled {r["pg_w"]} n {r["n"]}'); continue
         d[r['pat']].append(r)
     if d: R[op] = d
 def m(op, p, c):

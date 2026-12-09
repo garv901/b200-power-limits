@@ -30,3 +30,5 @@ Rules: submit with -p priority when it starts now, else main; skip bus 00000000:
 | E6 | 28421 | done: NVLink data-dependent, mostly the HBM ends | results/toggle_e6.md |
 | E7 | CPU only | done: null (reordering changes toggles < 0.1 %); GPU step skipped | results/toggle_e7.md |
 | E8 | 28421 | done: no throttling in 10 min; cap binds first | results/toggle_e8.md |
+| D1 | 28428 | done: DBI-like cost on the memory side (HBM link / L2 fill) and on the L2-to-SM crossbar; HBM chips linear; inside the SM the cost is 1s | results/toggle_d1.md |
+| inversion | CPU + 28428 | done: software inversion recovers at most 6 % of the data cost (15 MHz at the cap) even for free; real codes are a net loss | results/toggle_inv.md |
